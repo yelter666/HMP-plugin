@@ -21,12 +21,12 @@ jobs:
           python-version: '3.11'
       # 插件后端依赖 fastapi/pydantic（宿主自带，CI 需自装）；二维码为可选依赖。
       - name: Install
-        working-directory: core
+        working-directory: plugin/core
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[api,qr,dev]"
       - name: pytest
-        working-directory: core
+        working-directory: plugin/core
         run: python -m pytest -q
 
   plugin-syntax:

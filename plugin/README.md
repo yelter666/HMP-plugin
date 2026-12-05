@@ -14,11 +14,15 @@ plugin/
 │   └── plugin_api.py        # 后端命名空间 /api/plugins/hermes-companion/*
 ├── desktop/
 │   └── plugin.js            # 桌面面板 + 侧栏导航入口（纯 ESM，无构建）
-└── core/                    # 安装时复制进来：core/hermes_companion
+└── core/                    # 宿主无关核心，随包一起发布（自包含）
+    ├── hermes_companion/    # 配对 / 设备 / 票据 / 桥 / WS 透传 / 建任务策略
+    ├── tests/               # 109 项单测 + 1 跳过
+    └── pyproject.toml       # 仅开发 / CI 使用
 ```
 
-`plugin_api.py` 会把同级的 `core/` 插入 `sys.path`，因此安装时必须一并复制
-`core/hermes_companion`（`scripts/install-plugin.sh` 已处理）。
+`plugin_api.py` 把同级的 `core/` 插入 `sys.path`。核心包随 `plugin/` 一起发布，
+市场按 `subdir: plugin` 安装时无需再复制任何东西；`scripts/install-plugin.sh`
+只是本机调试时跳过 Rescan 等待的快捷方式。
 
 ## 两个 SDK 不要混用
 

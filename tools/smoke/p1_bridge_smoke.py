@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "core"))
+sys.path.insert(0, str(ROOT / "plugin" / "core"))
 
 from hermes_companion.hosts.desktop import DesktopHost  # noqa: E402
 from hermes_companion.runtime import CompanionService  # noqa: E402

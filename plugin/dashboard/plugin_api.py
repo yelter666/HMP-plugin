@@ -19,15 +19,14 @@ from fastapi import APIRouter
 
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
-# 两个候选：安装后核心包被复制进插件目录；仓库开发期它在仓库根的 core/。
-# 只认这两个位置，不做全盘搜索——避免加载到别的 checkout 的旧版本。
-_CORE_CANDIDATES = [_PLUGIN_ROOT / "core", _PLUGIN_ROOT.parent / "core"]
-_CORE_DIR = next((p for p in _CORE_CANDIDATES if (p / "hermes_companion").is_dir()), None)
+# 核心包随插件包一起发布：plugin/core/hermes_companion。
+# 只认这一个位置，不做全盘搜索——避免加载到别的 checkout 的旧版本。
+_CORE_DIR = _PLUGIN_ROOT / "core"
 
-if _CORE_DIR is None:
+if not (_CORE_DIR / "hermes_companion").is_dir():
     raise RuntimeError(
-        "找不到核心包 hermes_companion。请把 core/ 一并复制进插件包"
-        f"（期望位置：{_CORE_CANDIDATES[0]}），或 pip install -e <repo>/core"
+        "插件包不完整：缺少核心包 hermes_companion"
+        f"（期望位置：{_CORE_DIR}）。请重新安装完整插件包，不要只复制 desktop/ 半边。"
     )
 
 core_str = str(_CORE_DIR)

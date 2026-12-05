@@ -20,10 +20,13 @@ fi
 # 1) agent 半（插件后端 + 面板后端）
 mkdir -p "$DEST_ROOT"
 cp -R "$SRC_ROOT/plugin/." "$DEST_ROOT/"
-mkdir -p "$DEST_ROOT/core"
-cp -R "$SRC_ROOT/core/hermes_companion" "$DEST_ROOT/core/"
-# Finder 会不断重建 .DS_Store，别让它跟着装进 HERMES_HOME
+# 核心包已随 plugin/ 一起发布（plugin/core），不再单独复制；
+# 市场安装走同样的包，无需本脚本。
+# Finder 会不断重建 .DS_Store；.tmp / __pycache__ 是本地跑测试留下的，
+# 都别让它们跟着装进 HERMES_HOME（市场安装从干净 clone 走，本来就没有）。
 find "$DEST_ROOT" -name '.DS_Store' -delete 2>/dev/null || true
+find "$DEST_ROOT" -type d \( -name '.tmp' -o -name '__pycache__' -o -name '.pytest_cache' \) \
+  -prune -exec rm -rf {} + 2>/dev/null || true
 echo "✓ agent 半 → $DEST_ROOT"
 
 # 2) desktop 半（渲染进程加载的 plugin.js）
