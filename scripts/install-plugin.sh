@@ -22,6 +22,8 @@ mkdir -p "$DEST_ROOT"
 cp -R "$SRC_ROOT/plugin/." "$DEST_ROOT/"
 mkdir -p "$DEST_ROOT/core"
 cp -R "$SRC_ROOT/core/hermes_companion" "$DEST_ROOT/core/"
+# Finder 会不断重建 .DS_Store，别让它跟着装进 HERMES_HOME
+find "$DEST_ROOT" -name '.DS_Store' -delete 2>/dev/null || true
 echo "✓ agent 半 → $DEST_ROOT"
 
 # 2) desktop 半（渲染进程加载的 plugin.js）
