@@ -1,0 +1,27 @@
+# 待提交到 NousResearch/hermes-agent 的 plugin-catalog/hermes-companion.yaml
+# 提交前把 sha 换成你准备发布的那个提交的 40 位 SHA（目录只接受完整 SHA，
+# 不接受分支或 tag）；每次改 pin 都是新 PR，会被重新审阅。
+#
+# 目录条目不是自助注册：由插件仓库 owner 向 hermes-agent 提 PR，维护者人审合并。
+# 合入后 docs 构建会把目录发布成 live JSON，用户无需升级 Hermes 即可搜到。
+name: hermes-companion
+repo: https://github.com/yelter666/HMP-plugin
+sha: REPLACE_WITH_40_HEX_COMMIT_SHA
+subdir: plugin
+description: Pair an iPhone or iPad with this Hermes host over LAN or tunnel; scan a QR code and run sessions from the phone.
+maintainer: yelter666
+tier: community
+category: desktop
+requires_hermes: ">=0.23"
+title: "Hermes移动伴侣"
+version: "0.1.1"
+readme: true
+platforms: [macos, linux, windows]
+image: ""
+screenshots: []
+known_issues: []
+capabilities:
+  provides_tools: []
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []

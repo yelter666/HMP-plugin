@@ -28,8 +28,8 @@ iPhone / iPad ──dt_ 设备令牌（LAN / 隧道）──► 桥（0.0.0.0:31
 
 | 目录 | 内容 |
 |---|---|
-| `core/hermes_companion/` | 宿主无关核心：配对 / 设备 / 票据 / 桥 / WS 透传 / 建任务策略 / 隧道 / 双宿主适配器 |
-| `core/tests/` | 109 项单测 + 1 跳过（`python -m pytest`） |
+| `plugin/core/hermes_companion/` | 宿主无关核心：配对 / 设备 / 票据 / 桥 / WS 透传 / 建任务策略 / 隧道 / 双宿主适配器 |
+| `plugin/core/tests/` | 109 项单测 + 1 跳过（`python -m pytest`） |
 | `plugin/plugin.yaml` | 插件清单（`kind: standalone`，`requires_hermes >= 0.23`） |
 | `plugin/desktop/plugin.js` | 渲染进程半：侧栏导航「Hermes移动伴侣」+ 面板 UI，纯 ESM |
 | `plugin/dashboard/plugin_api.py` | 面板后端薄壳：同进程内起桥、出码、取设备列表 |
@@ -37,7 +37,23 @@ iPhone / iPad ──dt_ 设备令牌（LAN / 隧道）──► 桥（0.0.0.0:31
 | `tools/spikes/` | P0/P1 只读探针（surface、鉴权门、CLI 会话同源） |
 | `tools/smoke/` | 桥冒烟（真端口 10 项）+ M2 真实网关链路（`p2_ws_real_smoke.py`） |
 
-## 安装
+## 从市场安装（用户路径，无需本地脚本）
+
+`plugin/` 是自包含包：`plugin/core/hermes_companion` 随包发布，安装后不缺核心。
+公开仓库，任何人都能从 GitHub 安装到指定提交，不依赖克隆本仓库或跑安装脚本：
+
+```bash
+hermes plugins install yelter666/HMP-plugin#plugin \
+  --ref <40-hex-sha> --yes-deps --enable
+```
+
+安装后 Hermes 自己把 `plugins/hermes-companion/desktop/` 镜像成
+`desktop-plugins/hermes-companion/` 并写 `.hermes-package.json` 指纹；
+只有等不及 Rescan 时才需要下面的本机安装脚本。目录上架后，
+`hermes plugins search companion` 才会返回结果，安装简化为
+`hermes plugins install hermes-companion`。
+
+## 安装（本机调试快捷方式）
 
 ```bash
 bash scripts/install-plugin.sh          # 装到 ~/.hermes
@@ -55,17 +71,34 @@ HERMES_HOME=/path/to/home bash scripts/install-plugin.sh   # 装到指定 HERMES
 ## 验证
 
 ```bash
-cd core
+cd plugin/core
 python -m pytest          # 109 passed, 1 skipped
 ```
 
 - 探针与冒烟只读，真端口跑：`python tools/smoke/p1_bridge_smoke.py`
 - 面板打不开：设置 → 能力/插件 → 确认「桌面」开关；仍不行退出并重启 Hermes Desktop（桌面半只在启动与 Rescan 加载）；诊断 `hermes doctor`
 
+## 目录上架与风险披露
+
+目录条目草案在 `catalog/hermes-companion.yaml`。提交方式： fork `NousResearch/hermes-agent` →
+把该文件放到 `plugin-catalog/hermes-companion.yaml`（`sha` 换成发布提交的 40 位 SHA）→
+在对应 checkout 跑 `hermes plugins validate plugin --install-deps --json` → 由仓库 owner 提 PR
+等待人审。目录只接受人审条目，没有自助注册；每次改 pin 都是新 PR。
+
+`validate` 会在 `security scan` 报 3 条 `caution`（`constants.py:47`、`tunnel.py:62/85`
+的 `tunnel_service`）：远程连接会拉起 `cloudflared tunnel --url ... --no-autoupdate`。
+这不是 dangerous，但审阅者会逐条看，所以在此如实披露运行时行为：
+
+- **网络**：桥监听 `0.0.0.0:3181–3185`（本机局域网可达）；选择远程连接时启动 cloudflared 隧道，流量经 Cloudflare；不向第三方服务上报遥测。
+- **子进程**：`hermes gateway tickets --serve --json`（取票）、`hermes gateway attach --start`（CLI 宿主）、`cloudflared tunnel`（可选远程）。
+- **文件**：只在 `$HERMES_HOME/companion/` 下写本插件自己的设备/配对状态；`workspace.list` 只读列举宿主主目录内的目录，限定主目录、单层 200 条封顶、跳过隐藏项。
+- **凭据**：设备令牌留在手机 Keychain；插件不读取 `.env`、`auth.json`、浏览器或其他厂商的凭据存储，也不保存 Hermes 账户令牌。
+- **审批**：插件不自动批准任何宿主操作，不改动 Hermes 核心行为，桌面半只用官方 plugin SDK 的公开插槽。
+
 ## 与移动端仓库的关系
 
 - 协议规则的**唯一真源**是 `contract-vectors.json`（配对 / 关闭码 / RPC 帧 / 会话字段别名 / 不变量），位于 **Hermes-Mobile-Partner/contracts/**；改协议必须先改契约，再改两端实现与本仓库的桥。
-- 桥的白名单 30 条清单只有一处：`core/hermes_companion/proxy.py`（读会话 + 四条执行 + 建任务选单 + 审批澄清）。
+- 桥的白名单 30 条清单只有一处：`plugin/core/hermes_companion/proxy.py`（读会话 + 四条执行 + 建任务选单 + 审批澄清）。
 - 桥自有关闭码 `4401 / 4403 / 4500 / 4501 / 4503`，`1012` 原样透传；**不复用** Hermes 原生码——`4009` 是 session busy，不是设备撤销。
 - 手机端 `ws://<bridge>/ws`，带 `Authorization: Bearer dt_…` 与子协议 `hermes-companion-v1`。
 
