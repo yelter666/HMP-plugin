@@ -1,0 +1,108 @@
+"""转发策略单测：白名单的每一条判断都要能被举例证明。"""
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from hermes_companion.proxy import ALLOWED_METHODS, RpcPolicy, Stats  # noqa: E402
+
+
+def req(method: str, rid=1, params=None) -> str:
+    frame = {"jsonrpc": "2.0", "id": rid, "method": method}
+    if params is not None:
+        frame["params"] = params
+    return json.dumps(frame)
+
+
+class ClientFrameTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.stats = Stats()
+        self.policy = RpcPolicy(self.stats)
+
+    def test_allowed_methods_pass(self):
+        for method in ("session.list", "client.capabilities", "prompt.submit",
+                       "session.events.since", "approval.respond"):
+            self.assertTrue(self.policy.inspect_client(req(method)).forward, method)
+
+    def test_config_write_denied_with_rpc_error(self):
+        verdict = self.policy.inspect_client(req("config.write", rid=9, params={"a": 1}))
+        self.assertEqual(verdict.action, "deny")
+        err = verdict.frame["error"]
+        self.assertEqual(err["code"], -32601)
+        self.assertEqual(verdict.frame["id"], 9, "必须带回原 id，手机才能把错误配对到请求")
+        self.assertEqual(err["data"]["code"], "BRIDGE_METHOD_DENIED")
+        self.assertIn("配置", err["message"], "拒绝理由要说人话")
+
+    def test_denied_notification_is_dropped_without_reply(self):
+        verdict = self.policy.inspect_client(json.dumps({"jsonrpc": "2.0", "method": "terminal.write"}))
+        self.assertEqual(verdict.action, "drop")
+
+    def test_unknown_method_denied(self):
+        self.assertEqual(self.policy.inspect_client(req("whatever.custom")).action, "deny")
+
+    def test_whitelist_has_no_prefix_wildcard_leak(self):
+        # 防止有人日后加个 startswith 兜底：这些变体都不在清单里
+        for method in ("session.listX", "session.list.evil", "prompt.submitAll", "approval.respond.extra"):
+            self.assertNotIn(method, ALLOWED_METHODS)
+            self.assertEqual(self.policy.inspect_client(req(method)).action, "deny", method)
+
+    def test_response_only_allowed_after_server_request(self):
+        # 宿主没问过的问题，客户端不能凭空回执
+        forged = json.dumps({"jsonrpc": "2.0", "id": 77, "result": {"choice": "allow"}})
+        self.assertEqual(self.policy.inspect_client(forged).action, "drop")
+
+        # 宿主发起 id=77 的请求后，回执才放行
+        self.policy.inspect_server(json.dumps({"jsonrpc": "2.0", "id": 77,
+                                               "method": "approval.request", "params": {}}))
+        self.assertEqual(self.policy.inspect_client(forged).action, "forward")
+        # 用完即失效（一次性）
+        self.assertEqual(self.policy.inspect_client(forged).action, "drop")
+
+    def test_response_id_type_is_not_confused(self):
+        self.policy.inspect_server(json.dumps({"id": 1, "method": "approval.request"}))
+        self.assertEqual(self.policy.inspect_client(json.dumps({"id": "1", "result": {}})).action,
+                         "drop", "字符串 '1' 与数字 1 不是同一个请求")
+
+    def test_malformed_and_empty_dropped(self):
+        for raw in ("not json", "[]", "123", "null"):
+            self.assertEqual(self.policy.inspect_client(raw).action, "drop", raw)
+
+    def test_pending_table_is_bounded(self):
+        for i in range(600):
+            self.policy.inspect_server(json.dumps({"id": i, "method": "approval.request"}))
+        self.assertLessEqual(self.policy.pending_count(), 256)
+
+    def test_counters(self):
+        self.policy.inspect_client(req("session.list"))
+        self.policy.inspect_client(req("config.write"))
+        snap = self.stats.snapshot()
+        self.assertEqual(snap["frames_in"], 1)
+        self.assertEqual(snap["denied"], 1)
+
+
+class ServerFrameTest(unittest.TestCase):
+    def test_events_and_results_always_forwarded(self):
+        policy = RpcPolicy()
+        for raw in (
+            json.dumps({"jsonrpc": "2.0", "method": "event",
+                        "params": {"type": "gateway.ready", "payload": {}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "result": {"sessions": []}}),
+            json.dumps({"jsonrpc": "2.0", "method": "session.event",
+                        "params": {"type": "prompt.delta", "payload": {"text": "hi"}}}),
+        ):
+            self.assertTrue(policy.inspect_server(raw).forward, raw[:40])
+
+    def test_server_request_counted_for_fencing(self):
+        stats = Stats()
+        policy = RpcPolicy(stats)
+        policy.inspect_server(json.dumps({"id": 5, "method": "approval.request"}))
+        self.assertEqual(stats.snapshot()["server_requests"], 1)
+        self.assertEqual(policy.pending_count(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

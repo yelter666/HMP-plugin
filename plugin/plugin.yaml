@@ -1,0 +1,12 @@
+name: hermes-companion
+version: 0.1.1
+description: "Hermes移动伴侣：扫码把 iPhone/iPad 连到本机 Hermes（局域网或隧道）。桌面面板出码，CLI 模式独立起桥。"
+author: "Hermes Mobile"
+kind: standalone
+requires_hermes: ">=0.23"
+license: "Proprietary"
+homepage: ""
+tags:
+  - mobile
+  - companion
+  - pairing

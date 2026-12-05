@@ -1,0 +1,533 @@
+"""桥：手机唯一能碰到的入口。
+
+为什么必须有它（P0 实测结论，不是设计偏好）：
+- Hermes 拒绝绑非回环（auth gate 无 provider 时直接退出进程）；
+- 插件路由在鉴权门内且另需 plugin grant，手机拿不到；
+- 因此「手机 → 桥（0.0.0.0:3181）→ 回环网关」是唯一拓扑。
+
+本文件负责：鉴权、配对、设备、健康检查，以及 WebSocket 透传（M2）。
+透传是**薄**的：桥不改写任何 JSON-RPC 帧的内容，只做三件事——
+换票据连上游、按白名单决定某帧过不过、把两边的关闭事件翻译给对方。
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import dataclass
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from . import PROTOCOL_VERSION, __version__
+from .constants import (
+    BRIDGE_BIND_HOST,
+    BRIDGE_PORT_BASE,
+    BRIDGE_PORT_SPAN,
+    WS_CLOSE_CLIENT_TIMEOUT,
+    WS_CLOSE_DEVICE_REVOKED,
+    WS_CLOSE_POLICY,
+    WS_CLOSE_UPSTREAM_CLOSED,
+    WS_KEEPALIVE_SECONDS,
+    WS_PING_TIMEOUT_SECONDS,
+    WS_PROTOCOL,
+    WS_TOKEN_PROTOCOL_PREFIX,
+)
+from .devices import DeviceRegistry
+from .hosts.base import HostAdapter
+from .pairing import PairingError, PairingPool
+from .proxy import RpcPolicy, Stats
+from .sessions import LiveSession, SessionHub
+from .tickets import TicketBroker, TicketError
+from . import workspace
+from .uplink import UpstreamLink
+from .wsproto import (
+    CLOSE_SERVICE_RESTART,
+    WSClosed,
+    WSError,
+    server_accept,
+)
+
+MAX_BODY = 8 * 1024
+
+
+@dataclass
+class BridgeConfig:
+    mode: str = "lan"           # lan | tunnel
+    public_addr: str = ""       # 手机该连的地址（隧道域名或局域网 IP）
+    lan_addr: str = ""          # 局域网兜底地址
+    tunnel_url: str = ""
+
+
+class BridgeState:
+    """桥的全部可变状态。一个桥实例一份，线程间共享。"""
+
+    def __init__(self, host: HostAdapter, registry: DeviceRegistry,
+                 broker: TicketBroker, *, mode: str = "lan") -> None:
+        self.host = host
+        self.registry = registry
+        self.broker = broker
+        self.pool = PairingPool()
+        self.hub = SessionHub()
+        self.stats = Stats()
+        self.ws_enabled = True
+        self.mode = mode
+        # 手机端「完全放行」档位默认关闭：误触一次等于关掉全部审批
+        self.allow_yolo = False
+        self.port: int | None = None
+        self.public_addr = ""
+        self.lan_addr = ""
+        self.started_at = time.time()
+        self.lock = threading.RLock()
+        self._last_flush = time.time()
+
+    @property
+    def install_id(self) -> str:
+        return self.host.install_id()
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "service": "hermes-companion-bridge",
+            "version": __version__,
+            "protocol": PROTOCOL_VERSION,
+            "install_id": self.install_id,
+            "host_name": self.host.host_name(),
+            "mode": self.mode,
+            "port": self.port,
+            "host_kind": self.host.kind,
+            "gateway_state": self.host.gateway_state(),
+            "devices": self.registry.count(),
+            "sessions": self.hub.count(),
+            "ws": self.stats.snapshot(),
+            "uptime": int(time.time() - self.started_at),
+        }
+
+    # ---- 设备撤销：HTTP 与 WS 都要立刻失效 ----
+    def revoke_device(self, device_id: str) -> bool:
+        removed = self.registry.revoke(device_id)
+        if removed:
+            self.hub.close_device(device_id, WS_CLOSE_DEVICE_REVOKED, "设备已被移除")
+        return removed
+
+    def revoke_all(self) -> int:
+        count = self.registry.revoke_all()
+        self.hub.close_all(WS_CLOSE_DEVICE_REVOKED, "全部设备已被移除")
+        return count
+
+    def maybe_flush(self) -> None:
+        """每 60s 落一次 last_seen，避免每个请求都写盘。"""
+        now = time.time()
+        if now - self._last_flush > 60:
+            self._last_flush = now
+            self.registry.flush()
+
+    def issue_pairing(self) -> dict[str, Any]:
+        if not self.public_addr:
+            raise TicketError("ADDR_UNKNOWN", "还没有可用地址：请先在面板里开启局域网或远程")
+        offer = self.pool.issue(
+            mode=self.mode, addr=self.public_addr, install_id=self.install_id,
+            lan=self.lan_addr or None, host_name=self.host.host_name(),
+        )
+        return {
+            "code": offer.code,
+            "payload": offer.payload(),
+            "expires_in": offer.remaining,
+            "mode": offer.mode,
+            "addr": offer.addr,
+        }
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server_version = f"HermesCompanion/{__version__}"
+    protocol_version = "HTTP/1.1"   # WS 升级要求 1.1；普通响应已带 Content-Length
+    state: BridgeState  # 由 BridgeServer 注入
+
+    # ---- 基础 ----
+    def log_message(self, fmt: str, *args) -> None:
+        # 默认会往 stderr 打访问日志（含路径）；这里只保留方法+状态，不记 query/头
+        return None
+
+    def _send(self, status: int, payload: dict[str, Any],
+              headers: dict[str, str] | None = None) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _error(self, status: int, code: str, message: str, retryable: bool = False,
+               headers: dict[str, str] | None = None) -> None:
+        self._send(status, {"ok": False, "error": {"code": code, "message": message,
+                                                  "retryable": retryable}}, headers=headers)
+
+    def _body(self) -> dict[str, Any]:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return {}
+        if length > MAX_BODY:
+            raise ValueError("body too large")
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw or b"{}")
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid json: {exc}") from exc
+        return data if isinstance(data, dict) else {}
+
+    def _device(self):
+        auth = self.headers.get("Authorization") or ""
+        if not auth.startswith("Bearer "):
+            return None
+        return self.state.registry.verify(auth[7:].strip())
+
+    def _require_device(self):
+        device = self._device()
+        if device is None:
+            self._error(HTTPStatus.UNAUTHORIZED, "BRIDGE_DEVICE_REVOKED",
+                        "设备未授权或已被移除，请重新扫码", retryable=False)
+            return None
+        self.state.registry.touch(device.device_id)
+        self.state.maybe_flush()
+        return device
+
+    # ---- 路由 ----
+    def do_GET(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+
+        if path in ("/health", "/v1/health"):
+            self._send(HTTPStatus.OK, self.state.health())
+            return
+
+        if path == "/v1/devices":
+            if self._require_device() is None:
+                return
+            self._send(HTTPStatus.OK, {"ok": True, "devices": [d.to_public() for d in self.state.registry.list()]})
+            return
+
+        if path == "/v1/pairing":
+            if self._require_device() is None:
+                return
+            try:
+                self._send(HTTPStatus.OK, {"ok": True, **self.state.issue_pairing()})
+            except TicketError as exc:
+                self._error(HTTPStatus.CONFLICT, exc.code, exc.message, retryable=True)
+            return
+
+        if path in ("/ws", "/v1/ws"):
+            self._handle_ws()
+            return
+
+        self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知路径 {path}")
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+
+        if path == "/v1/pair":
+            try:
+                body = self._body()
+            except ValueError as exc:
+                self._error(HTTPStatus.BAD_REQUEST, "BAD_REQUEST", str(exc))
+                return
+            code = str(body.get("code") or "").strip()
+            try:
+                self.state.pool.consume(code, install_id=body.get("install_id") or None)
+            except PairingError as exc:
+                status = HTTPStatus.UNAUTHORIZED if exc.code in (
+                    "PAIRING_CODE_MISMATCH", "HOST_MISMATCH") else HTTPStatus.CONFLICT
+                self._error(status, exc.code, exc.message, retryable=exc.retryable)
+                return
+
+            device, token, evicted = self.state.registry.register(
+                name=str(body.get("device_name") or "iPhone"),
+                platform=str(body.get("platform") or ""),
+                app_version=str(body.get("app_version") or ""),
+            )
+            self._send(HTTPStatus.OK, {
+                "ok": True,
+                "token": token,  # 唯一一次明文返回
+                "device": device.to_public(),
+                "host": {"install_id": self.state.install_id, "name": self.state.host.host_name(),
+                         "mode": self.state.mode},
+                "evicted": evicted,
+            })
+            return
+
+        if path == "/v1/pairing":
+            if self._require_device() is None:
+                return
+            try:
+                self._send(HTTPStatus.OK, {"ok": True, **self.state.issue_pairing()})
+            except TicketError as exc:
+                self._error(HTTPStatus.CONFLICT, exc.code, exc.message, retryable=True)
+            return
+
+        self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知路径 {path}")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path.startswith("/v1/devices/"):
+            if self._require_device() is None:
+                return
+            device_id = path.rsplit("/", 1)[-1]
+            if self.state.revoke_device(device_id):
+                self._send(HTTPStatus.OK, {"ok": True, "revoked": device_id})
+            else:
+                self._error(HTTPStatus.NOT_FOUND, "DEVICE_NOT_FOUND", "设备不存在")
+            return
+        self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知路径 {path}")
+
+    # ---- WebSocket 透传 ----
+    def _ws_token(self) -> str:
+        """令牌来源：优先 Authorization 头；兼容不能自定义头的客户端走子协议。
+
+        子协议同时承担两件事：协商版本（hermes-companion-v1）与兜底携带令牌
+        （hermes-companion-token.<dt_…>），和上游 hermes-gateway-ticket.<…> 同构。
+        """
+        auth = self.headers.get("Authorization") or ""
+        if auth.startswith("Bearer "):
+            return auth[7:].strip()
+        for proto in (self.headers.get("Sec-WebSocket-Protocol") or "").split(","):
+            proto = proto.strip()
+            if proto.startswith(WS_TOKEN_PROTOCOL_PREFIX):
+                return proto[len(WS_TOKEN_PROTOCOL_PREFIX):].strip()
+        return ""
+
+    def _handle_ws(self) -> None:
+        state = self.state
+        if not state.ws_enabled:
+            self._error(HTTPStatus.SERVICE_UNAVAILABLE, "BRIDGE_WS_DISABLED",
+                        "WebSocket 已在面板中关闭", retryable=True)
+            return
+
+        if "websocket" not in (self.headers.get("Upgrade") or "").lower():
+            # 普通 GET 打过来是配置错误：明确 426，而不是当成 WS 用
+            self._error(HTTPStatus.UPGRADE_REQUIRED, "BRIDGE_WS_UPGRADE_REQUIRED",
+                        "该路径只接受 WebSocket 升级请求", retryable=False,
+                        headers={"Upgrade": "websocket"})
+            return
+
+        device = state.registry.verify(self._ws_token())
+        if device is None:
+            # 升级之前就拒：手机拿到的是 HTTP 401，能直接区分「令牌失效」与「网络问题」
+            self._error(HTTPStatus.UNAUTHORIZED, "BRIDGE_DEVICE_REVOKED",
+                        "设备未授权或已被移除，请重新扫码", retryable=False)
+            return
+
+        link = UpstreamLink(state.broker)
+        try:
+            link.connect()
+        except TicketError as exc:
+            # 先连上游再升级：网关不可用时手机看到 503，而不是「连上就被踢」
+            state.stats.inc("upstream_errors")
+            self._error(HTTPStatus.SERVICE_UNAVAILABLE, exc.code, exc.message, retryable=True)
+            return
+
+        try:
+            conn, _negotiated = server_accept(self, subprotocols=[WS_PROTOCOL])
+        except WSError as exc:
+            link.shutdown()
+            self._error(HTTPStatus.BAD_REQUEST, "BRIDGE_WS_HANDSHAKE", exc.reason)
+            return
+
+        self.close_connection = True
+        state.registry.touch(device.device_id)
+        state.stats.inc("ws_total")
+        state.stats.inc("ws_open")
+        session = state.hub.register(device.device_id, conn,
+                                     device_name=device.name,
+                                     peer=self.client_address[0] if self.client_address else "")
+        try:
+            self._pump(link, conn, session)
+        finally:
+            state.stats.dec("ws_open")
+            state.hub.unregister(session)
+            link.shutdown()
+            state.maybe_flush()
+
+    def _serve_local(self, raw: str, conn, state: BridgeState) -> bool:
+        """桥自持的方法：本地答完，不问上游。
+
+        目前只有一个 —— `workspace.list`（手机端挑新任务的工作目录）。
+        放这里而不是塞进 ALLOWED_METHODS，是因为它根本不经过网关：
+        转发过去只会被上游当作未知方法拒掉。
+
+        返回 True 表示这一帧已经处理完毕（无论成功还是报错），调用方跳过转发。
+        非本地方法原样返回 False，交给策略层。
+        """
+        try:
+            msg = json.loads(raw)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(msg, dict) or msg.get("method") != workspace.METHOD:
+            return False
+
+        msg_id = msg.get("id")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        try:
+            result = workspace.list_directories(params)
+            frame = {"jsonrpc": "2.0", "id": msg_id, "result": result}
+        except workspace.WorkspaceError as exc:
+            frame = workspace.error_frame(msg_id, exc)
+            state.stats.inc("denied")
+        except Exception:  # noqa: BLE001 - 目录列举失败不该拖垮整条连接
+            frame = workspace.error_frame(
+                msg_id, workspace.WorkspaceError("PATH_UNREADABLE", "目录读取失败"))
+        conn.send_text(json.dumps(frame, ensure_ascii=False))
+        return True
+
+    def _pump(self, link: UpstreamLink, conn, session: LiveSession) -> None:
+        """双向透传。宿主→手机在子线程，手机→宿主留在本线程。"""
+        state = self.state
+        policy = RpcPolicy(state.stats, allow_yolo=state.allow_yolo)
+        stop = threading.Event()
+
+        def upstream_to_phone() -> None:
+            code, reason = WS_CLOSE_UPSTREAM_CLOSED, "上游连接结束"
+            try:
+                while not stop.is_set():
+                    kind, data = link.recv_message()
+                    if kind != "text":
+                        continue                      # 手机侧只消费文本 JSON
+                    if policy.inspect_server(data).forward:
+                        conn.send_text(data)
+                        session.frames_out += 1
+            except WSClosed as exc:
+                reason = f"上游关闭 {exc.code} {exc.reason}".strip()
+                # 1012 = 宿主重启：原样透传，手机据此清游标重建，而不是退避重试
+                code = CLOSE_SERVICE_RESTART if exc.code == CLOSE_SERVICE_RESTART else WS_CLOSE_UPSTREAM_CLOSED
+            except WSError as exc:
+                code, reason = WS_CLOSE_UPSTREAM_CLOSED, exc.reason
+            except (OSError, ValueError) as exc:
+                code, reason = WS_CLOSE_UPSTREAM_CLOSED, f"上游 IO 错误：{exc}"
+            finally:
+                stop.set()
+                conn.close(code, reason[:100])
+                conn.shutdown()
+
+        def keepalive() -> None:
+            while not stop.wait(WS_KEEPALIVE_SECONDS):
+                if conn.closed:
+                    return
+                if time.time() - conn.last_pong_at > WS_PING_TIMEOUT_SECONDS:
+                    # 手机侧已失联（120s 无 pong）：主动收尸，避免线程堆积
+                    conn.close(WS_CLOSE_CLIENT_TIMEOUT, "心跳超时")
+                    conn.shutdown()
+                    return
+                try:
+                    conn.ping(b"hc")
+                except WSClosed:
+                    return
+
+        worker = threading.Thread(target=upstream_to_phone, name="hc-upstream", daemon=True)
+        worker.start()
+        heartbeat = threading.Thread(target=keepalive, name="hc-keepalive", daemon=True)
+        heartbeat.start()
+
+        try:
+            while not stop.is_set():
+                kind, data = conn.recv_message()
+                if kind != "text":
+                    continue
+                if self._serve_local(data, conn, state):
+                    session.frames_in += 1
+                    continue
+                verdict = policy.inspect_client(data)
+                if verdict.forward:
+                    link.send_text(verdict.outbound or data)
+                    session.frames_in += 1
+                elif verdict.action == "deny" and verdict.frame is not None:
+                    conn.send_text(json.dumps(verdict.frame, ensure_ascii=False))
+        except WSClosed as exc:
+            # 手机主动断开，或桥自己（撤销/心跳）已关：通知上游收工
+            reason = "设备已撤销" if exc.code == WS_CLOSE_DEVICE_REVOKED else "客户端关闭"
+            link.close(1000, reason)
+        except WSError as exc:
+            conn.close(WS_CLOSE_POLICY, exc.reason[:100])
+            link.close(1000, "策略关闭")
+        except (OSError, ValueError):
+            link.close(1000, "客户端 IO 断开")
+        finally:
+            stop.set()
+            link.shutdown()
+            worker.join(timeout=2)
+            heartbeat.join(timeout=1)
+
+
+class _BridgeHTTPServer(ThreadingHTTPServer):
+    """手机侧掉线是常态（切网、锁屏、隧道抖动），不要刷一屏堆栈。"""
+
+    daemon_threads = True
+
+    def handle_error(self, request, client_address) -> None:  # noqa: D102
+        import sys
+
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
+class BridgeServer:
+    """ThreadingHTTPServer 外壳；start() 非阻塞，stop() 幂等。"""
+
+    def __init__(self, state: BridgeState, *, bind: str = BRIDGE_BIND_HOST,
+                 port: int | None = None) -> None:
+        self.state = state
+        handler = type("BoundHandler", (_Handler,), {"state": state})
+
+        # 从 3181 起顺延：先由适配器挑，再真绑；探测与绑定之间有竞态，
+        # 所以绑定失败时继续往后试，而不是直接抛。
+        candidates = ([port] if port is not None
+                      else list(range(BRIDGE_PORT_BASE, BRIDGE_PORT_BASE + BRIDGE_PORT_SPAN)))
+        last_error: Exception | None = None
+        httpd = None
+        for candidate in candidates:
+            try:
+                httpd = _BridgeHTTPServer((bind, candidate), handler)
+                break
+            except OSError as exc:
+                last_error = exc
+        if httpd is None:
+            raise RuntimeError(f"{bind} 上无可用端口：{last_error}")
+
+        self._httpd = httpd
+        self._httpd.daemon_threads = True
+        state.port = self._httpd.server_address[1]
+        self._thread: threading.Thread | None = None
+
+    @property
+    def port(self) -> int:
+        return int(self.state.port or 0)
+
+    def start(self) -> int:
+        if self._thread and self._thread.is_alive():
+            return self.port
+        self._thread = threading.Thread(target=self._httpd.serve_forever,
+                                        name="hermes-companion-bridge", daemon=True)
+        self._thread.start()
+        return self.port
+
+    def stop(self) -> None:
+        try:
+            self._httpd.shutdown()
+        except Exception:
+            pass
+        try:
+            self._httpd.server_close()
+        except Exception:
+            pass
+        self._thread = None
+
+    @property
+    def running(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())

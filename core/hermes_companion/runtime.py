@@ -1,0 +1,251 @@
+"""服务装配层：把宿主编排成一条可启动的桥。
+
+两个宿主（桌面插件 / CLI 独立进程）都只调这里，不各自拼装。
+"""
+from __future__ import annotations
+
+import logging
+import socket
+import time
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .bridge import BridgeServer, BridgeState
+from .constants import devices_path, state_dir
+from .devices import DeviceRegistry
+from .hosts.base import HostAdapter
+from .pairing import PairingError
+from .qr import QrError, data_uri as qr_data_uri
+from .tickets import TicketBroker, TicketError
+
+logger = logging.getLogger(__name__)
+
+
+def detect_lan_ip() -> str:
+    """拿本机在局域网里的出口 IP。
+
+    用 UDP connect 触发路由选择（不发包），比遍历网卡可靠：
+    多网卡（VPN / Docker bridge）时不会挑到 172.17.x。
+    """
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("223.5.5.5", 53))
+            return sock.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+
+
+class CompanionService:
+    """一个 Hermes 主机的移动伴侣运行时。"""
+
+    def __init__(self, host: HostAdapter, *, hermes_home: Path | None = None,
+                 hermes_bin: str | None = None) -> None:
+        self.host = host
+        home = Path(hermes_home or host.hermes_home)
+        self.registry = DeviceRegistry(devices_path(home))
+        self.broker = TicketBroker(hermes_bin)
+        self.state = BridgeState(host, self.registry, self.broker)
+        self.server: BridgeServer | None = None
+        self._home = home
+        self._port_file = state_dir(home) / "bridge.json"
+
+    # ---- 单机单桥 ----
+    def _alive_bridge(self) -> dict[str, Any] | None:
+        """已有桥的登记信息；进程还在且端口连得上才算「活着」。
+
+        为什么必须拦：桌面插件和 CLI 同时起桥会各自持有一份设备表，
+        用户会遇到「手机上明明配对过、换一种启动方式就要重扫」。
+        """
+        import json
+        import os
+
+        try:
+            info = json.loads(self._port_file.read_text())
+        except (OSError, ValueError):
+            return None
+        pid = int(info.get("pid") or 0)
+        if pid:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return None  # 进程已死：这是残留登记，允许覆盖
+        port = int(info.get("port") or 0)
+        if port:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.4)
+                if probe.connect_ex(("127.0.0.1", port)) != 0:
+                    return None
+        return info
+
+    def _write_port_file(self, port: int) -> None:
+        import json
+        import os
+
+        self._port_file.parent.mkdir(parents=True, exist_ok=True)
+        self._port_file.write_text(json.dumps({
+            "pid": os.getpid(), "port": port, "mode": self.state.mode,
+            "host_kind": self.host.kind, "started_at": time.time(),
+        }, ensure_ascii=False))
+        try:
+            os.chmod(self._port_file, 0o600)
+        except OSError:
+            pass
+
+    def _clear_port_file(self) -> None:
+        try:
+            if self._port_file.exists():
+                self._port_file.unlink()
+        except OSError:
+            pass
+
+    def _ensure_initial_pairing(self) -> None:
+        """点一次连接方式就出码，不用再手点「重新生成」。
+
+        `PairingPool.issue()` 每次都会换码，已有有效 offer 时直接复用，否则
+        重复调用 start 会让手机正要输入的旧码静默失效。地址尚未就绪时
+        不阻断启动：面板还有一次显式 `/pairing` 兜底。
+        """
+        if self.state.pool.current is not None:
+            return
+        try:
+            self.state.issue_pairing()
+        except PairingError as exc:
+            logger.warning("pairing not issued on start: %s", exc.message)
+        except TicketError as exc:
+            if exc.code != "ADDR_UNKNOWN":
+                raise  # 地址之外的启动错误不该被出码逻辑吞掉
+            logger.warning("pairing not issued on start: %s", exc.message)
+
+    # ---- 生命周期 ----
+    def start(self, *, mode: str = "lan", public_addr: str | None = None,
+              port: int | None = None, adopt: bool = False) -> dict[str, Any]:
+        if self.server and self.server.running:
+            # 不在这里补码：mode/public_addr 的变更在桥已运行时本就未生效，
+            # 若按旧地址签发会误导用户。面板的 /pairing 兜底负责这种场景。
+            return self.status()
+
+        existing = self._alive_bridge()
+        if existing and not adopt:
+            raise TicketError(
+                "BRIDGE_ALREADY_RUNNING",
+                f"本机已有桥在运行（端口 {existing.get('port')}，宿主 {existing.get('host_kind')}）。"
+                f"请先停止它，或直接使用该端口。",
+            )
+
+        self.host.ensure_gateway()
+
+        lan_ip = detect_lan_ip()
+        self.state.mode = mode
+        self.state.lan_addr = f"http://{lan_ip}:{{port}}"  # 端口绑定后回填
+        self.state.public_addr = ""
+
+        self.server = BridgeServer(self.state, port=port)
+        bound = self.server.start()
+        self._write_port_file(bound)
+
+        self.state.lan_addr = f"http://{lan_ip}:{bound}"
+        if mode == "tunnel" and public_addr:
+            self.state.public_addr = public_addr.rstrip("/")
+        else:
+            self.state.public_addr = self.state.lan_addr
+            self.state.mode = "lan"
+        self._ensure_initial_pairing()
+        return self.status()
+
+    def stop(self) -> None:
+        if self.server:
+            self.server.stop()
+            self.server = None
+        self._clear_port_file()
+
+    @property
+    def running(self) -> bool:
+        return bool(self.server and self.server.running)
+
+    # ---- 状态与操作 ----
+    def status(self) -> dict[str, Any]:
+        base = self.state.health()
+        base.update({
+            "running": self.running,
+            "bridge_port": self.state.port,
+            "public_addr": self.state.public_addr,
+            "lan_addr": self.state.lan_addr,
+            "lifecycle": self.host.lifecycle(),
+            "device_limit": self.registry.limit,
+        })
+        offer = self.state.pool.current
+        # 面板每 3 秒取一次 status：码被扫掉或临期时自动补一张新的，
+        # 用户看到的二维码不会停留在已经失效的旧码上。显式取消与锁定码不补。
+        if self.running and self.state.pool.needs_refresh:
+            try:
+                self.state.issue_pairing()
+            except (PairingError, TicketError) as exc:
+                logger.warning("pairing auto-refresh skipped: %s", getattr(exc, "message", exc))
+            offer = self.state.pool.current
+        if offer:
+            payload = offer.payload()
+            base["pairing"] = {
+                "code": offer.code,
+                "expires_in": offer.remaining,
+                "payload": payload,
+                "mode": offer.mode,
+                "addr": offer.addr,
+                # 供桌面面板直接 <img src>：手机扫一下就完成配对，不用手抄 6 位码。
+                # 载荷超长（例如超长隧道域名）时降级为 None，面板仍显示码与链接。
+                "qr": self._pairing_qr(payload),
+            }
+        else:
+            base["pairing"] = None
+        return base
+
+    @staticmethod
+    def _pairing_qr(payload: str) -> str | None:
+        try:
+            return qr_data_uri(payload)
+        except QrError as exc:
+            logger.warning("pairing qr skipped: %s", exc)
+            return None
+
+    def issue_pairing(self, *, mode: str | None = None) -> dict[str, Any]:
+        if not self.running:
+            raise TicketError("BRIDGE_STOPPED", "桥尚未启动")
+        if mode and mode != self.state.mode:
+            self.state.mode = mode
+        return self.state.issue_pairing()
+
+    def cancel_pairing(self) -> None:
+        self.state.pool.clear()
+
+    def devices(self) -> list[dict[str, Any]]:
+        return [d.to_public() for d in self.registry.list()]
+
+    def sessions(self) -> list[dict[str, Any]]:
+        return self.state.hub.snapshot()
+
+    def revoke(self, device_id: str) -> bool:
+        # 必须走 BridgeState：撤销要同时切断该设备已建立的 WS，而不是等下次请求
+        return self.state.revoke_device(device_id)
+
+    def revoke_all(self) -> int:
+        return self.state.revoke_all()
+
+    # ---- 诊断 ----
+    def diagnostic(self) -> dict[str, Any]:
+        """给「复制诊断信息」按钮用。刻意不含：令牌、票据、本地路径、prompt 正文。"""
+        return {
+            "version": __version__,
+            "host_kind": self.host.kind,
+            "gateway_state": self.host.gateway_state(),
+            "bridge_running": self.running,
+            "bridge_port": self.state.port,
+            "mode": self.state.mode,
+            "capabilities": self.broker.endpoint.capabilities,
+            "authority_epoch": self.broker.endpoint.authority_epoch,
+            "devices": self.registry.count(),
+            "sessions": self.state.hub.count(),
+            "ws": self.state.stats.snapshot(),
+        }
+
+
+__all__ = ["CompanionService", "detect_lan_ip", "PairingError"]

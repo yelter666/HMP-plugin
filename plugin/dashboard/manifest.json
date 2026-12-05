@@ -1,0 +1,17 @@
+{
+  "name": "hermes-companion",
+  "label": "Hermes移动伴侣",
+  "description": "扫码把 iPhone/iPad 连到本机 Hermes（局域网或隧道）",
+  "icon": "device-mobile",
+  "version": "0.1.0",
+  "tab": {
+    "path": "/companion",
+    "position": "after:skills",
+    "hidden": true
+  },
+  "entry": "web.js",
+  "css": null,
+  "api": "plugin_api.py",
+  "has_api": true,
+  "source": "user"
+}

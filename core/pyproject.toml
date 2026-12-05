@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hermes-companion"
+version = "0.1.0"
+description = "Hermes移动伴侣的宿主无关核心：配对、设备、票据代理、桥"
+requires-python = ">=3.9"
+license = { text = "Proprietary" }
+dependencies = []
+
+[project.optional-dependencies]
+# 插件后端需要（Hermes 宿主自带 fastapi/pydantic，一般无需另装）
+api = ["fastapi>=0.110", "pydantic>=2"]
+# CLI 出码时画终端二维码，可选
+qr = ["qrcode>=7.4"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+hermes-companion = "hermes_companion.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["hermes_companion*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

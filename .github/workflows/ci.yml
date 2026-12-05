@@ -1,0 +1,76 @@
+name: plugin-ci
+
+# 验证流水线：只读、不发布。发布与否则由 Hermes 官方插件市场流程决定。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  core-tests:
+    name: 核心 · pytest（配对 / 桥 / 透传 / 建任务策略）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      # 插件后端依赖 fastapi/pydantic（宿主自带，CI 需自装）；二维码为可选依赖。
+      - name: Install
+        working-directory: core
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[api,qr,dev]"
+      - name: pytest
+        working-directory: core
+        run: python -m pytest -q
+
+  plugin-syntax:
+    name: 桌面半 · plugin.js 语法
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      # 裸模块说明符（@hermes/plugin-sdk、react）由宿主提供，解析失败属预期；
+      # 只有真正的语法错误才让流水线红。
+      - name: Parse plugin.js
+        run: |
+          node --input-type=module -e "
+            import('file://' + process.cwd() + '/plugin/desktop/plugin.js')
+              .then(() => console.log('plugin.js 可加载'))
+              .catch(e => {
+                const msg = String(e && e.message ? e.message : e);
+                if (/Cannot find (package|module)|@hermes\/plugin-sdk|react|ERR_MODULE_NOT_FOUND/i.test(msg)) {
+                  console.log('plugin.js 语法正确（裸模块由宿主提供）');
+                } else {
+                  console.error('plugin.js 有问题：' + msg);
+                  process.exit(1);
+                }
+              });
+          "
+
+  install-script:
+    name: 安装脚本 · 装到临时 HERMES_HOME 并核对产物
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install into a throwaway HERMES_HOME
+        run: |
+          set -eu
+          export HERMES_HOME="$RUNNER_TEMP/hermes-home"
+          mkdir -p "$HERMES_HOME"
+          bash scripts/install-plugin.sh
+          test -f "$HERMES_HOME/plugins/hermes-companion/plugin.yaml"
+          test -f "$HERMES_HOME/plugins/hermes-companion/core/hermes_companion/bridge.py"
+          test -f "$HERMES_HOME/desktop-plugins/hermes-companion/plugin.js"
+          test -f "$HERMES_HOME/desktop-plugins/hermes-companion/.hermes-package.json"
+          echo "安装产物齐全"
