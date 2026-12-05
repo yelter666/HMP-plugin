@@ -7,7 +7,7 @@ name = "hermes-companion"
 version = "0.1.0"
 description = "Hermes移动伴侣的宿主无关核心：配对、设备、票据代理、桥"
 requires-python = ">=3.9"
-license = { text = "Proprietary" }
+license = { text = "MIT" }
 dependencies = []
 
 [project.optional-dependencies]

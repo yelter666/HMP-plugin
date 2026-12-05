@@ -4,8 +4,8 @@ description: "Hermes移动伴侣：扫码把 iPhone/iPad 连到本机 Hermes（�
 author: "Hermes Mobile"
 kind: standalone
 requires_hermes: ">=0.23"
-license: "Proprietary"
-homepage: ""
+license: "MIT"
+homepage: "https://github.com/yelter666/HMP-plugin"
 tags:
   - mobile
   - companion

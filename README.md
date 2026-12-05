@@ -71,4 +71,4 @@ python -m pytest          # 109 passed, 1 skipped
 
 ## 许可
 
-Proprietary（与上游复用策略一并确认后再定）。
+MIT，见 `LICENSE`。仓库：<https://github.com/yelter666/HMP-plugin>。
