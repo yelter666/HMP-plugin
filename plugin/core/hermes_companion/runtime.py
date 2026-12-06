@@ -12,7 +12,7 @@ from typing import Any
 
 from . import __version__
 from .bridge import BridgeServer, BridgeState
-from .constants import devices_path, state_dir
+from .constants import BRIDGE_PORT_BASE, devices_path, state_dir
 from .devices import DeviceRegistry
 from .hosts.base import HostAdapter
 from .pairing import PairingError
@@ -188,10 +188,14 @@ class CompanionService:
         return self.tunnel.snapshot()
 
     def provision_tunnel(self, port: int | None = None) -> dict[str, Any]:
-        """分配/复用固定地址。幂等：同一台机器、同一端口不会重建隧道。"""
-        target = int(port or self.state.port or 0)
-        if not target:
-            raise TicketError("BRIDGE_STOPPED", "请先启动桥（或显式传端口）再分配固定地址")
+        """分配/复用固定地址。幂等：同一台机器、同一端口不会重建隧道。
+
+        端口只是「写进 ingress 的目标」，**不要求桥已经在跑**：面板是先点连接方式
+        再起桥的，若这里强求已绑定端口，用户点「远程」只会收到 409。桥没起时按
+        基准端口（3181）先记一条；真正绑定时若落到别的端口（3181 被占），
+        `start_named()` 的端口漂移分支会把 ingress 重写成实际端口，域名不变。
+        """
+        target = int(port or self.state.port or BRIDGE_PORT_BASE)
         self.tunnel.port = target
         try:
             return self.tunnel.provision(target)

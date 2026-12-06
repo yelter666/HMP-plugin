@@ -123,6 +123,28 @@ class SingleBridgeTest(unittest.TestCase):
         finally:
             service.stop()
 
+    def test_provision_works_before_the_bridge_is_up(self):
+        """面板是「先点连接方式、再起桥」：桥没起也要能分配固定地址。
+
+        真故障现场：provision 曾要求已绑定端口，桥没跑时直接 409 BRIDGE_STOPPED，
+        用户点「远程」只看到报错。端口在这里只是「写进 ingress 的目标」，
+        落到基准端口即可，真正绑定时端口漂移分支会重写 ingress。
+        """
+        from hermes_companion.constants import BRIDGE_PORT_BASE
+
+        seen = {}
+
+        def _fake_provision(port, *, http=None):
+            seen["port"] = port
+            return {"hostname": "hermes-deadbeef00.aimobile.top",
+                    "url": "https://hermes-deadbeef00.aimobile.top"}
+
+        service = CompanionService(_Host(self.home), hermes_home=self.home)
+        service.tunnel.provision = _fake_provision  # type: ignore[assignment]
+        out = service.provision_tunnel()
+        self.assertEqual(seen["port"], BRIDGE_PORT_BASE)
+        self.assertEqual(out["hostname"], "hermes-deadbeef00.aimobile.top")
+
 
 if __name__ == "__main__":
     unittest.main()
