@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest import mock
 
 from hermes_companion.provision import (
     CloudflareProvisioner,
@@ -26,7 +27,8 @@ from hermes_companion.provision import (
     save_record,
     subdomain_for,
 )
-from hermes_companion.tunnel import TunnelManager
+from hermes_companion import tunnel as tunnel_mod
+from hermes_companion.tunnel import CloudflaredTunnel, TunnelManager
 
 BASE = "aimobile.top"
 
@@ -37,10 +39,12 @@ class FakeHttp:
     def __init__(self, routes: list[tuple[str, str, int, Any]]) -> None:
         self.routes = routes
         self.calls: list[tuple[str, str, Any]] = []
+        self.headers: list[dict[str, str]] = []
 
     def __call__(self, method: str, url: str, headers: dict[str, str],
                  body: dict[str, Any] | None) -> tuple[int, Any]:
         self.calls.append((method, url, body))
+        self.headers.append(dict(headers))
         for m, needle, status, payload in self.routes:
             if m == method and needle in url:
                 return status, payload
@@ -232,7 +236,91 @@ class ManagerTest(unittest.TestCase):
             self.assertEqual(snap["kind"], "named")
 
 
+class BinaryDiscoveryTest(unittest.TestCase):
+    """「我明明装了 cloudflared，插件却说没装」——GUI 进程继承不到用户的 PATH。
+
+    真故障现场：本机 cloudflared 在 `~/.dsh/cloudflared/<ver>/darwin-arm64/` 下，
+    PATH 里没有；`shutil.which` 找不到就报 TUNNEL_UNAVAILABLE。
+    """
+
+    def test_env_override_wins(self):
+        with TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "cloudflared"
+            fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake.chmod(0o755)
+            os.environ["HERMES_CLOUDFLARED"] = str(fake)
+            try:
+                self.assertEqual(CloudflaredTunnel.binary(), os.path.realpath(fake))
+            finally:
+                os.environ.pop("HERMES_CLOUDFLARED", None)
+
+    def test_private_cache_copy_found_without_path(self):
+        with TemporaryDirectory() as tmp:
+            binp = Path(tmp) / "2026.11.0" / "darwin-arm64" / "cloudflared"
+            binp.parent.mkdir(parents=True)
+            binp.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            binp.chmod(0o755)
+            os.environ.pop("HERMES_CLOUDFLARED", None)
+            with mock.patch.object(tunnel_mod, "_BINARY_ABS", ()), \
+                    mock.patch.object(tunnel_mod, "_BINARY_GLOBS",
+                                      (str(Path(tmp) / "*" / "*" / "cloudflared"),)), \
+                    mock.patch.object(tunnel_mod.shutil, "which", return_value=None):
+                self.assertEqual(CloudflaredTunnel.binary(), os.path.realpath(binp))
+
+    def test_non_executable_is_ignored(self):
+        with TemporaryDirectory() as tmp:
+            plain = Path(tmp) / "cloudflared"
+            plain.write_text("not a binary", encoding="utf-8")
+            plain.chmod(0o644)
+            os.environ.pop("HERMES_CLOUDFLARED", None)
+            with mock.patch.object(tunnel_mod, "_BINARY_ABS", (str(plain),)), \
+                    mock.patch.object(tunnel_mod, "_BINARY_GLOBS", ()), \
+                    mock.patch.object(tunnel_mod.shutil, "which", return_value=None):
+                self.assertIsNone(CloudflaredTunnel.binary())
+
+    def test_snapshot_reports_binary_path(self):
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with mock.patch.object(CloudflaredTunnel, "binary",
+                                   staticmethod(lambda: "/opt/homebrew/bin/cloudflared")):
+                snap = TunnelManager(3181, state).snapshot()
+            self.assertEqual(snap["binary"], "/opt/homebrew/bin/cloudflared")
+
+
 class GuardTest(unittest.TestCase):
+    def test_urllib_call_sends_a_branded_user_agent(self):
+        """Cloudflare 默认拦 `Python-urllib/*`（403 / error code 1010）。
+
+        真故障现场：curl 拿同一枚 enroll 凭证 200，插件 403；差别只在 UA。
+        """
+        from hermes_companion import provision as prov_mod
+
+        seen: dict[str, Any] = {}
+
+        class _Resp:
+            status = 200
+
+            def read(self) -> bytes:
+                return b'{"ok":true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def _fake_urlopen(req, timeout=None):
+            seen.update(req.headers)
+            return _Resp()
+
+        with mock.patch.object(prov_mod.urllib.request, "urlopen", _fake_urlopen):
+            prov_mod.urllib_call("POST", "https://example.invalid/v1/tunnel",
+                                 {"Authorization": "Bearer x"}, {"port": 3181})
+        # urllib 会把头名规范化成首字母大写
+        ua = seen.get("User-agent") or seen.get("User-Agent") or ""
+        self.assertTrue(ua.startswith("Hermes-Companion/"), ua)
+        self.assertNotIn("Python-urllib", ua)
+
     def test_cloudflare_headers_mean_not_local(self):
         self.assertTrue(is_edge_request({"CF-Connecting-IP": "1.2.3.4"}))
         self.assertTrue(is_edge_request({"cf-ray": "8f"}))

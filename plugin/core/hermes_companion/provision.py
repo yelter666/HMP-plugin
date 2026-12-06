@@ -41,6 +41,9 @@ CF_API_BASE = "https://api.cloudflare.com/client/v4"
 DEFAULT_BASE_DOMAIN = "aimobile.top"
 DEFAULT_PREFIX = "hermes"
 DEFAULT_ENROLL_URL = "https://hermes-enroll.aimobile.top"
+# 固定 UA：Cloudflare 默认拦 `Python-urllib/*`（403 error code: 1010），
+# 且不同版本行为一致才好排查，所以不带随机后缀。
+USER_AGENT = "Hermes-Companion/0.1.1 (+https://github.com/yelter666/HMP-plugin)"
 
 _LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])?$")
 _LOCAL_MANAGED_DELETED_AT = "0001-01-01"
@@ -221,7 +224,11 @@ class HttpCall(Protocol):
 def urllib_call(method: str, url: str, headers: dict[str, str],
                 body: dict[str, Any] | None) -> tuple[int, Any]:
     data = None if body is None else json.dumps(body).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    # UA 必须显式给：Cloudflare 的浏览器完整性检查默认拦 `Python-urllib/3.x`
+    # （403 error code: 1010「banned your browser」）。用 curl 试能过、用插件就
+    # 被拦，就是这个原因。
+    merged = {"User-Agent": USER_AGENT, **headers}
+    req = urllib.request.Request(url, data=data, method=method, headers=merged)
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:

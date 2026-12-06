@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import glob
 import os
 import re
 import shutil
@@ -38,6 +39,50 @@ from .provision import (
 _URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 _REGISTERED = "Registered tunnel connection"
 _LOG_TAIL = 40
+
+# 显式覆盖优先（与 DSH 的 DSH_CF_BIN 同思路），其次 PATH，最后几个「别的工具
+# 已经装好了、只是没进 PATH」的私有缓存目录。GUI 应用启动的进程继承不到用户
+# shell 的 PATH，这是 macOS 上最常见的「我明明装了却说没装」。
+_BINARY_ENV = "HERMES_CLOUDFLARED"
+_BINARY_ABS = (
+    "/opt/homebrew/bin/cloudflared",   # Apple Silicon Homebrew
+    "/usr/local/bin/cloudflared",      # Intel Homebrew / 手动安装
+    "~/.local/bin/cloudflared",
+    "~/bin/cloudflared",
+)
+# 其它工具自带的副本：DSH 移动端、wrangler 的版本缓存（`<version>/<os>-<arch>/cloudflared`）。
+_BINARY_GLOBS = (
+    "~/.dsh/cloudflared/*/*/cloudflared",
+    "~/.wrangler/cloudflared/*/cloudflared",
+    "~/Library/Preferences/.wrangler/cloudflared/*/cloudflared",
+    "~/Library/Application Support/.wrangler/cloudflared/*/cloudflared",
+)
+
+
+def binary_candidates() -> list[str]:
+    """按可信度排列的候选路径（只列存在且可执行的）。"""
+    out: list[str] = []
+    override = os.environ.get(_BINARY_ENV, "").strip()
+    if override:
+        out.append(os.path.expanduser(override))
+    found = shutil.which(TUNNEL_PROVIDER)
+    if found:
+        out.append(found)
+    for raw in _BINARY_ABS:
+        out.append(os.path.expanduser(raw))
+    for pattern in _BINARY_GLOBS:
+        hits = sorted(glob.glob(os.path.expanduser(pattern)), key=os.path.getmtime, reverse=True)
+        out.extend(hits)          # 新版本优先
+    seen: set[str] = set()
+    unique: list[str] = []
+    for path in out:
+        real = os.path.realpath(path)
+        if real in seen:
+            continue
+        seen.add(real)
+        if os.path.isfile(real) and os.access(real, os.X_OK):
+            unique.append(real)
+    return unique
 
 
 class TunnelError(Exception):
@@ -68,7 +113,9 @@ class CloudflaredTunnel:
 
     @staticmethod
     def binary() -> str | None:
-        return shutil.which(TUNNEL_PROVIDER)
+        """找到任何一个可用的 cloudflared：覆盖变量 → PATH → 常见私有缓存。"""
+        found = binary_candidates()
+        return found[0] if found else None
 
     @classmethod
     def available(cls) -> bool:
@@ -77,8 +124,11 @@ class CloudflaredTunnel:
     def _require_binary(self) -> str:
         binary = self.binary()
         if not binary:
-            raise TunnelError("TUNNEL_UNAVAILABLE",
-                              "未检测到 cloudflared，请先安装（brew install cloudflared）")
+            raise TunnelError(
+                "TUNNEL_UNAVAILABLE",
+                "未检测到 cloudflared：装一个（brew install cloudflared）"
+                f"，或用 {_BINARY_ENV} 指向已有的二进制",
+            )
         return binary
 
     # ---- quick ----
@@ -222,6 +272,7 @@ class TunnelManager(CloudflaredTunnel):
             "provider": rec.provider if rec else "",
             "error": self.state.error,
             "log_tail": list(self.state.log_tail)[-8:],
+            "binary": self.binary() or "",
             "can_provision": bool(secrets_map.get("HERMES_ENROLL_TOKEN")
                                   or secrets_map.get("HERMES_CF_API_TOKEN")),
         }
