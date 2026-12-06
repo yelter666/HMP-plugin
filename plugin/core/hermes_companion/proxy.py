@@ -159,6 +159,45 @@ def _sanitize_interrupt(params: dict[str, Any]) -> tuple[dict[str, Any], list[st
     }, dropped
 
 
+# ---- 参数兼容层 ----
+# 网关对不认识的参数不是「忽略」，而是整帧判 4001 invalid_params 并把字段名回在
+# `data.fields` 里。实测（0.23.5，两处都复现过）：
+#   session.resume 拒 inline_images / lazy；session.list 缺省 scope=live。
+# 旧客户端因此表现为「点任务报错」和「任务列表永远是空的」。在这里做最小归一，
+# 让旧包不必重装也能用；新客户端本就发合法参数，等于空操作。
+_RESUME_REJECTED_FIELDS = ("inline_images", "lazy")
+
+# session.list 缺省只列「活着的运行时会话」，桌面没在跑任务时必然是 0 条。
+# 移动端要的是历史会话列表 = stored。
+DEFAULT_LIST_SCOPE = "stored"
+
+
+def _normalize_session_resume(params: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    key = _as_text(params.get("session_id"), "session_id", limit=128)
+    clean = {k: v for k, v in params.items() if k not in _RESUME_REJECTED_FIELDS}
+    clean["session_id"] = key
+    dropped = [k for k in params if k in _RESUME_REJECTED_FIELDS]
+    return clean, dropped
+
+
+def _normalize_session_list(params: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    clean = dict(params)
+    changed: list[str] = []
+    if not clean.get("scope"):
+        clean["scope"] = DEFAULT_LIST_SCOPE
+        changed.append("scope")
+    if "limit" in clean:
+        limit = clean["limit"]
+        # 上限由桥兜住：列表行极重，旧客户端可能传个巨大的 limit。
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            clean["limit"] = 60
+            changed.append("limit")
+        elif limit <= 0 or limit > 200:
+            clean["limit"] = 60
+            changed.append("limit")
+    return clean, changed
+
+
 
 class Stats:
     """桥的计数器。给面板与诊断用，刻意只存整数，不存任何帧内容。"""
@@ -197,6 +236,8 @@ class Verdict:
 _SANITIZERS: dict[str, str] = {
     "session.create": "_sanitize_create_call",
     "session.interrupt": "_sanitize_interrupt_call",
+    "session.resume": "_normalize_session_resume_call",
+    "session.list": "_normalize_session_list_call",
 }
 
 
@@ -296,14 +337,22 @@ class RpcPolicy:
             return json.dumps(msg, ensure_ascii=False)
 
         params = msg.get("params")
+        # `session.list` 常被无参调用（旧客户端连 params 都不发）：那是合法的，
+        # 当成空对象交给兼容层补 scope。其余方法缺 params 一律按参数错拒掉。
+        if params is None and method == "session.list":
+            params = {}
         if not isinstance(params, dict):
             return self._arg_error(msg, "BRIDGE_BAD_ARG", "params 必须是对象")
 
         try:
             if method == "session.create":
                 clean, dropped = _sanitize_create(params, allow_yolo=self.allow_yolo)
-            else:
+            elif method == "session.interrupt":
                 clean, dropped = _sanitize_interrupt(params)
+            elif method == "session.resume":
+                clean, dropped = _normalize_session_resume(params)
+            else:
+                clean, dropped = _normalize_session_list(params)
         except ArgError as exc:
             return self._arg_error(msg, exc.code, exc.message)
 

@@ -84,6 +84,50 @@ class ClientFrameTest(unittest.TestCase):
         self.assertEqual(snap["denied"], 1)
 
 
+class ParamCompatTest(unittest.TestCase):
+    """参数兼容层：网关拒的字段要剥掉，缺省语义要补齐，但绝不替客户端做授权决定。"""
+
+    def setUp(self) -> None:
+        self.stats = Stats()
+        self.policy = RpcPolicy(self.stats)
+
+    def _params(self, method: str, params: dict) -> dict:
+        verdict = self.policy.inspect_client(req(method, params=params))
+        self.assertTrue(verdict.forward, verdict.reason)
+        return json.loads(verdict.outbound or "{}").get("params") or {}
+
+    def test_resume_drops_fields_the_gateway_rejects(self):
+        # 实测 0.23.5：带上 inline_images 或 lazy 就整帧 4001 invalid_params，
+        # 表现为「点任务直接报错、会话打不开」。
+        got = self._params("session.resume", {"session_id": "local-x", "omit_messages": True,
+                                              "inline_images": False, "lazy": True})
+        self.assertEqual(got, {"session_id": "local-x", "omit_messages": True})
+        self.assertEqual(self.stats.snapshot()["scrubbed"], 2)
+
+    def test_resume_without_session_id_is_rejected_locally(self):
+        verdict = self.policy.inspect_client(req("session.resume", params={"omit_messages": True}))
+        self.assertEqual(verdict.action, "deny")
+        self.assertEqual(verdict.frame["error"]["data"]["code"], "BRIDGE_BAD_ARG")
+
+    def test_resume_keeps_legal_fields_untouched(self):
+        params = {"session_id": "local-x", "defer_history": True, "cols": 80, "profile": "work"}
+        self.assertEqual(self._params("session.resume", params), params)
+
+    def test_list_defaults_to_stored_scope(self):
+        # 网关缺省 scope=live，桌面没在跑任务时永远 0 条 —— 旧客户端因此看不到任何任务。
+        self.assertEqual(self._params("session.list", {})["scope"], "stored")
+        self.assertEqual(self._params("session.list", {"scope": ""})["scope"], "stored")
+
+    def test_list_keeps_explicit_scope_and_limit(self):
+        params = {"scope": "live", "limit": 30, "include_hidden": True}
+        self.assertEqual(self._params("session.list", params), params)
+
+    def test_list_clamps_absurd_limit(self):
+        for limit in (0, -5, 5000, "60", True):
+            self.assertEqual(self._params("session.list", {"limit": limit})["limit"], 60, limit)
+        self.assertEqual(self._params("session.list", {"limit": 200})["limit"], 200)
+
+
 class ServerFrameTest(unittest.TestCase):
     def test_events_and_results_always_forwarded(self):
         policy = RpcPolicy()
