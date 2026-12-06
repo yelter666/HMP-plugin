@@ -64,11 +64,22 @@ function describeError(exc) {
   return raw
 }
 
-function useStatus(pollMs = 3000) {
+/**
+ * 面板数据源：一次轮询同时取「状态 + 已配对设备 + 在线会话」。
+ *
+ * 三个接口的失效级别不同：`/status` 是主信息，它失败说明桥/网关这条链路断了，
+ * 必须显示错误；`/devices`、`/sessions` 只是细节，旧后端上可能没有（404），
+ * 这时静默保留上一次结果，不要用「设备列表取不到」掩盖真正的桥状态。
+ */
+function useBridgeSnapshot(pollMs = 3000) {
   const [status, setStatus] = useState(null)
+  const [devices, setDevices] = useState([])
+  const [limit, setLimit] = useState(0)
+  const [sessions, setSessions] = useState([])
   const [error, setError] = useState('')
-  // 轮询与手动刷新共用：任一来源返回前递增，让在途的旧响应自动失效。
+  // 轮询与操作后刷新共用：任一来源返回前递增，让在途的旧响应自动失效。
   const generationRef = useRef(0)
+  const [reloadKey, setReloadKey] = useState(0)
 
   useEffect(() => {
     let alive = true
@@ -77,12 +88,24 @@ function useStatus(pollMs = 3000) {
       try {
         const next = await getApi().rest('/status')
         // 慢响应不能盖掉后到的新码/新状态。
-        if (alive && seq === generationRef.current) {
-          setStatus(next)
-          setError('')
-        }
+        if (!alive || seq !== generationRef.current) return
+        setStatus(next)
+        setError('')
       } catch (exc) {
         if (alive && seq === generationRef.current) setError(describeError(exc))
+        return
+      }
+      try {
+        const [roster, live] = await Promise.all([
+          getApi().rest('/devices'),
+          getApi().rest('/sessions')
+        ])
+        if (!alive || seq !== generationRef.current) return
+        setDevices(Array.isArray(roster && roster.devices) ? roster.devices : [])
+        setLimit(Number((roster && roster.limit) || 0))
+        setSessions(Array.isArray(live && live.sessions) ? live.sessions : [])
+      } catch {
+        // 细节接口不可用：保留上一次已知结果，不覆盖主状态
       }
     }
     tick()
@@ -92,13 +115,20 @@ function useStatus(pollMs = 3000) {
       generationRef.current++
       window.clearInterval(timer)
     }
-  }, [pollMs])
+  }, [pollMs, reloadKey])
 
-  const applyStatus = next => {
-    generationRef.current++ // 操作后的显式刷新也要作废在途 poll
-    setStatus(next)
+  // 操作（启动/出码/移除设备）之后要立刻反映真实状态：作废在途 poll 并重跑一轮。
+  const reload = () => {
+    generationRef.current++
+    setReloadKey(key => key + 1)
   }
-  return { status, error, setStatus: applyStatus }
+  return { status, devices, limit, sessions, error, reload }
+}
+
+/// 安装 id 只用于人眼区分「这台机器的桥」，取前 8 位足够，不要整串糊满一行。
+function shortId(value) {
+  const raw = String(value || '')
+  return raw.length > 8 ? raw.slice(0, 8) : raw
 }
 
 // ---- 小组件（原生元素，避免依赖 UI kit 的 props 细节） ----
@@ -150,10 +180,12 @@ function Card({ active, title, subtitle, onClick }) {
 
 function CompanionPane() {
   const t = usePluginI18n(ID)
-  const { status, error, setStatus } = useStatus()
+  const { status, devices: paired, limit, sessions: live, error, reload } = useBridgeSnapshot()
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false) // state 更新是异步的，连点必须用 ref 守住
   const [notice, setNotice] = useState('')
+  // 移除设备是「踢掉一台已经能连上来的手机」，不能单击即生效：行内两段式确认。
+  const [confirmId, setConfirmId] = useState('')
 
   const act = async (fn, okText) => {
     if (busyRef.current) return
@@ -161,31 +193,34 @@ function CompanionPane() {
     setBusy(true)
     setNotice('')
     let opError = ''
-    let statusError = ''
     try {
       await fn()
     } catch (exc) {
       opError = describeError(exc)
     } finally {
-      // 无论操作成功还是报错，都刷新一次状态：否则失败后面板会停在旧状态上。
-      try {
-        setStatus(await getApi().rest('/status'))
-      } catch (exc) {
-        statusError = describeError(exc)
-      } finally {
-        // 操作本身的结果优先；状态刷新失败只作为次选提示，不覆盖成功信息。
-        setNotice(opError || statusError || okText || '')
-        setBusy(false)
-        busyRef.current = false
-      }
+      // 无论成功还是报错都重取一轮状态：否则失败后面板会停在旧状态上。
+      reload()
+      setNotice(opError || okText || '')
+      setBusy(false)
+      busyRef.current = false
     }
   }
 
   const running = Boolean(status && status.running)
   const pairing = status && status.pairing
   const mode = (status && status.mode) || 'lan'
-  const devices = (status && status.devices) || 0
-  const online = (status && status.sessions) || 0
+  const onlineCount = Array.isArray(live) ? live.length : 0
+  const pairedCount = Array.isArray(paired) ? paired.length : 0
+
+  /// 相对时间：设备列表里「3 分钟前活跃」比一串绝对时间戳有用得多。
+  const lastSeen = stamp => {
+    const seconds = Math.max(0, Date.now() / 1000 - Number(stamp || 0))
+    if (!Number.isFinite(seconds) || Number(stamp) <= 0) return ''
+    if (seconds < 60) return t('justNow')
+    if (seconds < 3600) return t('minutesAgo', Math.floor(seconds / 60))
+    if (seconds < 86400) return t('hoursAgo', Math.floor(seconds / 3600))
+    return t('daysAgo', Math.floor(seconds / 86400))
+  }
 
   const start = async nextMode =>
     act(async () => {
@@ -225,19 +260,51 @@ function CompanionPane() {
   return jsxs('div', {
     className: 'flex h-full flex-col gap-3 overflow-y-auto p-3 text-sm',
     children: [
-      // 头部状态
+      // 主机卡：解决「我现在连的是哪台机器、跑的是哪版」——多机开发者最常问的两句。
       jsxs('div', {
-        className: 'flex items-center justify-between',
+        className: 'rounded-md border border-(--ui-border, #dcdcdc) px-2.5 py-2',
         children: [
-          jsx('div', { className: 'font-medium', children: t('title') }),
-          jsxs(Row, {
+          jsxs('div', {
+            className: 'flex items-center justify-between gap-2',
             children: [
-              jsx(Dot, { tone: running ? 'ok' : 'idle' }),
-              jsx('span', {
-                className: 'text-[0.6875rem] text-(--ui-text-tertiary)',
-                children: running ? t('bridgeUp', status && status.bridge_port) : t('bridgeDown')
-              })
+              jsxs(Row, {
+                children: [
+                  jsx(Dot, { tone: running ? 'ok' : 'idle' }),
+                  jsx('div', {
+                    className: 'truncate text-[0.8125rem] font-medium',
+                    children: (status && status.host_name) || t('hostFallback')
+                  })
+                ]
+              }),
+              status && status.version
+                ? jsx('span', {
+                    style: {
+                      flex: '0 0 auto',
+                      border: '1px solid var(--ui-border, #dcdcdc)',
+                      borderRadius: 4,
+                      padding: '1px 5px',
+                      fontSize: '0.625rem',
+                      color: 'var(--ui-text-tertiary)',
+                      fontVariantNumeric: 'tabular-nums'
+                    },
+                    children: `v${status.version}`
+                  })
+                : null
             ]
+          }),
+          jsx('div', {
+            className: 'mt-1 text-[0.6875rem] text-(--ui-text-tertiary)',
+            children: running ? t('bridgeUp', status.bridge_port) : t('bridgeDown')
+          }),
+          jsx('div', {
+            className: 'mt-0.5 text-[0.625rem] text-(--ui-text-tertiary)',
+            children: status
+              ? t('hostMeta', {
+                  protocol: status.protocol || '-',
+                  kind: status.host_kind || '-',
+                  install: shortId(status.install_id)
+                })
+              : t('hostUnknown')
           })
         ]
       }),
@@ -368,21 +435,145 @@ function CompanionPane() {
         ]
       }),
 
-      // 设备
+      // 已配对设备：逐条渲染，而不是只给一个数字——名字认得出是哪台手机才有用。
       jsxs('div', {
-        className: 'flex items-center justify-between text-[0.6875rem] text-(--ui-text-tertiary)',
+        className: 'flex flex-col gap-1.5',
         children: [
-          jsxs('span', {
+          jsxs('div', {
+            className: 'flex items-center justify-between text-[0.6875rem] text-(--ui-text-tertiary)',
             children: [
-              t('devices', devices),
-              online > 0 ? ` · ${t('online', online)}` : ''
+              jsx('span', {
+                children: [
+                  t('devices', limit ? `${pairedCount} / ${limit}` : pairedCount),
+                  onlineCount > 0 ? ` · ${t('online', onlineCount)}` : ''
+                ].join('')
+              }),
+              jsx('button', {
+                type: 'button',
+                className: 'hover:text-foreground',
+                onClick: () => act(() => getApi().rest('/diagnostic'), ''),
+                children: t('diagnostic')
+              })
             ]
           }),
-          jsx('button', {
-            type: 'button',
-            className: 'hover:text-foreground',
-            onClick: () => act(() => getApi().rest('/diagnostic'), ''),
-            children: t('diagnostic')
+
+          pairedCount === 0
+            ? jsx('div', {
+                style: {
+                  border: '1px dashed var(--ui-border, #dcdcdc)',
+                  borderRadius: 4,
+                  padding: '8px 10px',
+                  fontSize: '0.6875rem',
+                  color: 'var(--ui-text-tertiary)'
+                },
+                children: t('noDevices')
+              })
+            : null,
+
+          ...(paired || []).map(device => {
+            const deviceId = device.device_id || ''
+            const session = (live || []).find(item => item.device_id === deviceId)
+            const seen = lastSeen(device.last_seen_at)
+            const meta = [device.platform, device.app_version ? `App ${device.app_version}` : '', seen]
+              .filter(Boolean)
+              .join(' · ')
+            return jsxs(
+              'div',
+              {
+                style: {
+                  border: '1px solid var(--ui-border, #dcdcdc)',
+                  borderRadius: 4,
+                  padding: '7px 10px'
+                },
+                children: [
+                  jsxs('div', {
+                    style: { display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 },
+                    children: [
+                      jsxs('div', {
+                        style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 },
+                        children: [
+                          jsx(Dot, { tone: session ? 'ok' : 'idle' }),
+                          jsx('div', {
+                            style: { minWidth: 0 },
+                            children: [
+                              jsxs('div', {
+                                style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 },
+                                children: [
+                                  jsx('span', {
+                                    className: 'truncate text-[0.8125rem]',
+                                    children: device.name || t('unnamedDevice')
+                                  }),
+                                  session
+                                    ? jsx('span', {
+                                        style: {
+                                          flex: '0 0 auto',
+                                          borderRadius: 3,
+                                          padding: '0 3px',
+                                          fontSize: '0.5625rem',
+                                          background: 'rgba(46, 139, 87, 0.14)',
+                                          color: 'var(--ui-success, #2E8B57)'
+                                        },
+                                        children: t('onlineNow')
+                                      })
+                                    : null
+                                ]
+                              }),
+                              jsx('div', {
+                                className: 'truncate text-[0.625rem] text-(--ui-text-tertiary)',
+                                children: meta || t('neverSeen')
+                              })
+                            ]
+                          })
+                        ]
+                      }),
+                      // 两段式移除：先点「移除」变确认，再点才真踢掉，避免误触断掉在用的手机。
+                      confirmId === deviceId
+                        ? jsxs('div', {
+                            style: { display: 'flex', alignItems: 'center', gap: 6, flex: '0 0 auto' },
+                            children: [
+                              jsx('button', {
+                                type: 'button',
+                                style: { fontSize: '0.625rem', color: 'var(--ui-danger, #d94f3d)' },
+                                onClick: () => {
+                                  setConfirmId('')
+                                  revoke(deviceId)
+                                },
+                                children: t('confirmRemove')
+                              }),
+                              jsx('button', {
+                                type: 'button',
+                                style: { fontSize: '0.625rem', color: 'var(--ui-text-tertiary)' },
+                                onClick: () => setConfirmId(''),
+                                children: t('cancel')
+                              })
+                            ]
+                          })
+                        : jsx('button', {
+                            type: 'button',
+                            style: {
+                              flex: '0 0 auto',
+                              fontSize: '0.625rem',
+                              color: 'var(--ui-text-tertiary)'
+                            },
+                            onClick: () => setConfirmId(deviceId),
+                            children: t('remove')
+                          })
+                    ]
+                  }),
+                  session
+                    ? jsx('div', {
+                        className: 'mt-1 text-[0.625rem] text-(--ui-text-tertiary)',
+                        children: t('sessionMeta', {
+                          peer: session.peer || '-',
+                          frames: (session.frames_in || 0) + (session.frames_out || 0),
+                          since: lastSeen(session.connected_at) || '-'
+                        })
+                      })
+                    : null
+                ]
+              },
+              deviceId
+            )
           })
         ]
       }),
@@ -485,8 +676,23 @@ export default {
         copyLink: '复制连接链接',
         copied: '已复制',
         copyFailed: '复制失败，请手动选择',
-        devices: n => `已连接 ${n} 台`,
+        devices: n => `已配对 ${n} 台`,
         online: n => `${n} 台在线`,
+        hostFallback: 'Hermes 主机',
+        hostUnknown: '主机信息读取中…',
+        hostMeta: ({ protocol, kind, install }) => `协议 v${protocol} · ${kind} · 安装 ${install}`,
+        noDevices: '还没有手机连上来，扫码配对后会出现在这里',
+        unnamedDevice: '未命名设备',
+        neverSeen: '从未连接',
+        onlineNow: '在线',
+        remove: '移除',
+        confirmRemove: '确认移除',
+        cancel: '取消',
+        sessionMeta: ({ peer, frames, since }) => `通道 ${peer} · ${frames} 帧 · ${since}接入`,
+        justNow: '刚刚',
+        minutesAgo: n => `${n} 分钟前`,
+        hoursAgo: n => `${n} 小时前`,
+        daysAgo: n => `${n} 天前`,
         diagnostic: '诊断信息',
         revoked: '已移除',
         started: '已启动',
@@ -512,8 +718,23 @@ export default {
         copyLink: 'Copy pairing link',
         copied: 'Copied',
         copyFailed: 'Copy failed — select manually',
-        devices: n => `${n} device(s) connected`,
+        devices: n => `${n} paired`,
         online: n => `${n} online`,
+        hostFallback: 'Hermes host',
+        hostUnknown: 'Reading host info…',
+        hostMeta: ({ protocol, kind, install }) => `protocol v${protocol} · ${kind} · install ${install}`,
+        noDevices: 'No phone yet — scan the code and it shows up here',
+        unnamedDevice: 'Unnamed device',
+        neverSeen: 'never connected',
+        onlineNow: 'live',
+        remove: 'Remove',
+        confirmRemove: 'Confirm',
+        cancel: 'Cancel',
+        sessionMeta: ({ peer, frames, since }) => `${peer} · ${frames} frames · connected ${since}`,
+        justNow: 'just now',
+        minutesAgo: n => `${n} min ago`,
+        hoursAgo: n => `${n} h ago`,
+        daysAgo: n => `${n} d ago`,
         diagnostic: 'Diagnostics',
         revoked: 'Removed',
         started: 'Started',
