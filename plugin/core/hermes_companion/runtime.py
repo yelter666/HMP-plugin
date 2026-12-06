@@ -18,6 +18,7 @@ from .hosts.base import HostAdapter
 from .pairing import PairingError
 from .qr import QrError, data_uri as qr_data_uri
 from .tickets import TicketBroker, TicketError
+from .tunnel import TunnelError, TunnelManager
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,7 @@ class CompanionService:
         self.server: BridgeServer | None = None
         self._home = home
         self._port_file = state_dir(home) / "bridge.json"
+        self.tunnel = TunnelManager(0, state_dir(home))
 
     # ---- 单机单桥 ----
     def _alive_bridge(self) -> dict[str, Any] | None:
@@ -121,8 +123,17 @@ class CompanionService:
     def start(self, *, mode: str = "lan", public_addr: str | None = None,
               port: int | None = None, adopt: bool = False) -> dict[str, Any]:
         if self.server and self.server.running:
-            # 不在这里补码：mode/public_addr 的变更在桥已运行时本就未生效，
-            # 若按旧地址签发会误导用户。面板的 /pairing 兜底负责这种场景。
+            # 桥已在跑：远程模式只补地址，不重启桥（重启会断掉在线设备）。
+            if mode == "tunnel" and not self.tunnel.state.running:
+                if public_addr:
+                    # 外部已就绪的隧道：直接采纳，不起 cloudflared。
+                    self.state.mode = "tunnel"
+                    self.state.public_addr = public_addr.rstrip("/")
+                    self.state.pool.clear()
+                    self._ensure_initial_pairing()
+                else:
+                    self.tunnel.port = self.state.port or 0
+                    self._open_tunnel()
             return self.status()
 
         existing = self._alive_bridge()
@@ -145,15 +156,60 @@ class CompanionService:
         self._write_port_file(bound)
 
         self.state.lan_addr = f"http://{lan_ip}:{bound}"
+        self.tunnel.port = bound
         if mode == "tunnel" and public_addr:
+            # 外部已就绪的隧道（例如用户自建反代）：直接用，不再起 cloudflared。
             self.state.public_addr = public_addr.rstrip("/")
+            self.state.mode = "tunnel"
+        elif mode == "tunnel":
+            self._open_tunnel()
         else:
             self.state.public_addr = self.state.lan_addr
             self.state.mode = "lan"
         self._ensure_initial_pairing()
         return self.status()
 
+    def _open_tunnel(self) -> dict[str, Any]:
+        """固定地址优先（有开通记录走 named），否则退回 quick。
+
+        地址一旦变化就把旧配对码作废并补一张新的：否则手机扫到的是上一个地址
+        （局域网或旧域名），面板看起来「有码」，实际连不上。
+        """
+        try:
+            url = self.tunnel.start()
+        except TunnelError as exc:
+            raise TicketError(exc.code, exc.message) from exc
+        changed = self.state.public_addr != url or self.state.mode != "tunnel"
+        self.state.mode = "tunnel"
+        self.state.public_addr = url
+        if changed:
+            self.state.pool.clear()
+            self._ensure_initial_pairing()
+        return self.tunnel.snapshot()
+
+    def provision_tunnel(self, port: int | None = None) -> dict[str, Any]:
+        """分配/复用固定地址。幂等：同一台机器、同一端口不会重建隧道。"""
+        target = int(port or self.state.port or 0)
+        if not target:
+            raise TicketError("BRIDGE_STOPPED", "请先启动桥（或显式传端口）再分配固定地址")
+        self.tunnel.port = target
+        try:
+            return self.tunnel.provision(target)
+        except TunnelError as exc:
+            raise TicketError(exc.code, exc.message) from exc
+
+    def tunnel_status(self) -> dict[str, Any]:
+        return self.tunnel.snapshot()
+
+    def stop_tunnel(self) -> None:
+        self.tunnel.stop()
+        if self.state.mode == "tunnel":
+            self.state.mode = "lan"
+            self.state.public_addr = self.state.lan_addr
+            self.state.pool.clear()
+
     def stop(self) -> None:
+        self.tunnel.stop()
         if self.server:
             self.server.stop()
             self.server = None
@@ -173,6 +229,7 @@ class CompanionService:
             "lan_addr": self.state.lan_addr,
             "lifecycle": self.host.lifecycle(),
             "device_limit": self.registry.limit,
+            "tunnel": self.tunnel.snapshot(),
         })
         offer = self.state.pool.current
         # 面板每 3 秒取一次 status：码被扫掉或临期时自动补一张新的，
@@ -240,6 +297,7 @@ class CompanionService:
             "bridge_running": self.running,
             "bridge_port": self.state.port,
             "mode": self.state.mode,
+            "tunnel": {k: v for k, v in self.tunnel.snapshot().items() if k != "log_tail"},
             "capabilities": self.broker.endpoint.capabilities,
             "authority_epoch": self.broker.endpoint.authority_epoch,
             "devices": self.registry.count(),

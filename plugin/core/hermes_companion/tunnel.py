@@ -1,25 +1,43 @@
-"""远程访问：cloudflared quick tunnel。
+"""远程访问：命名隧道（固定地址）与 quick tunnel（零配置兜底）。
 
-为什么不上自建反代：用户机器上不该多一个要维护的 TLS 入口；
-quick tunnel 给的是零配置的 https 域名，正好解决 iOS ATS 不允许明文的问题。
+两种形态共用一套生命周期：
 
-已知代价（写进风险表）：
-- quick tunnel 的域名每次重启都会变 → App 端必须允许「同一 install_id 换地址」；
-- 免费额度无 SLA，不能承诺可用性；
-- 流量过 Cloudflare 边缘，属于已在方案中声明的信任边界。
+- **named**：`cloudflared tunnel run`，token 走 `TUNNEL_TOKEN` 环境变量（不进 argv），
+  就绪判据是日志里出现 `Registered tunnel connection`。地址由开通器分配，长期不变。
+- **quick**：`cloudflared tunnel --url http://127.0.0.1:<port>`，地址形如
+  `https://<random>.trycloudflare.com`，每次重启都变。
+
+为什么仍然保留 quick：没有配置开通凭据的机器不该被挡在门外——先能连，再谈固定地址。
+但 quick 的地址会漂移，App 端必须接受「同一 install_id 换地址」。
 """
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 
 from .constants import TUNNEL_PROVIDER, TUNNEL_START_TIMEOUT
+from .provision import (
+    ProvisionError,
+    TunnelRecord,
+    install_id,
+    load_record,
+    load_secrets,
+    provisioner_from,
+    redact,
+    save_record,
+    subdomain_for,
+)
 
 _URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+_REGISTERED = "Registered tunnel connection"
+_LOG_TAIL = 40
 
 
 class TunnelError(Exception):
@@ -33,11 +51,15 @@ class TunnelError(Exception):
 class TunnelState:
     running: bool = False
     url: str = ""
+    kind: str = ""            # named | quick
     error: str = ""
     started_at: float = 0.0
+    log_tail: list[str] = field(default_factory=list)
 
 
 class CloudflaredTunnel:
+    """cloudflared 进程的持有者（quick tunnel 形态）。"""
+
     def __init__(self, port: int) -> None:
         self.port = port
         self.state = TunnelState()
@@ -52,39 +74,43 @@ class CloudflaredTunnel:
     def available(cls) -> bool:
         return cls.binary() is not None
 
+    def _require_binary(self) -> str:
+        binary = self.binary()
+        if not binary:
+            raise TunnelError("TUNNEL_UNAVAILABLE",
+                              "未检测到 cloudflared，请先安装（brew install cloudflared）")
+        return binary
+
+    # ---- quick ----
     def start(self) -> str:
         with self._lock:
             if self.state.running and self.state.url:
                 return self.state.url
-            binary = self.binary()
-            if not binary:
-                raise TunnelError("TUNNEL_UNAVAILABLE",
-                                  "未检测到 cloudflared，请先安装（brew install cloudflared）")
-
+            binary = self._require_binary()
             proc = subprocess.Popen(
                 [binary, "tunnel", "--url", f"http://127.0.0.1:{self.port}", "--no-autoupdate"],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
             )
             self._proc = proc
             deadline = time.time() + TUNNEL_START_TIMEOUT
-            url = ""
+            url, tail = "", []
             while time.time() < deadline:
                 line = proc.stdout.readline() if proc.stdout else ""
                 if not line:
                     if proc.poll() is not None:
                         break
                     continue
+                tail = (tail + [redact(line.rstrip())])[-_LOG_TAIL:]
                 match = _URL_RE.search(line)
                 if match:
                     url = match.group(0)
                     break
-
             if not url:
                 self.stop()
                 raise TunnelError("TUNNEL_START_FAILED",
                                   "cloudflared 未在超时内给出地址，请检查网络或改用局域网")
-
-            self.state = TunnelState(running=True, url=url, started_at=time.time())
+            self.state = TunnelState(running=True, url=url, kind="quick",
+                                     started_at=time.time(), log_tail=tail)
             return url
 
     def stop(self) -> None:
@@ -104,3 +130,98 @@ class CloudflaredTunnel:
     @property
     def url(self) -> str:
         return self.state.url
+
+
+class TunnelManager(CloudflaredTunnel):
+    """在 quick 之上加「固定地址」：开通、按记录起命名隧道、端口漂移时重写 ingress。"""
+
+    def __init__(self, port: int, state_dir: Path) -> None:
+        super().__init__(port)
+        self.state_dir = Path(state_dir)
+        self.record_path = self.state_dir / "tunnel-named.json"
+        self.record: TunnelRecord | None = load_record(self.record_path)
+
+    # ---- 开通 ----
+    def provision(self, port: int, *, http=None) -> dict[str, Any]:
+        """幂等：已有记录且端口未变时零网络调用，直接返回。"""
+        secrets_map = load_secrets(self.state_dir)
+        base = secrets_map.get("HERMES_TUNNEL_BASE_DOMAIN") or "aimobile.top"
+        prefix = secrets_map.get("HERMES_TUNNEL_PREFIX") or "hermes"
+        host_id = install_id(self.state_dir)
+        if self.record and self.record.port == port and self.record.hostname.endswith("." + base):
+            return self.record.public()
+        kwargs = {"http": http} if http is not None else {}
+        try:
+            prov = provisioner_from(secrets_map, **kwargs)
+            sub = (self.record.hostname.split(".")[0] if self.record
+                   else subdomain_for(host_id, prefix))
+            rec = prov.provision(int(port), subdomain=sub, host_id=host_id)
+        except ProvisionError as exc:
+            raise TunnelError(exc.code, exc.message) from exc
+        save_record(self.record_path, rec)
+        self.record = rec
+        return rec.public()
+
+    # ---- 生命周期 ----
+    def start(self) -> str:
+        return self.start_named() if self.record else super().start()
+
+    def start_named(self) -> str:
+        record = self.record
+        if record is None:
+            raise TunnelError("TUNNEL_NOT_PROVISIONED", "尚未分配固定地址，请先开通")
+        with self._lock:
+            if self.state.running and self.state.url:
+                return self.state.url
+            if record.port != self.port:
+                # 端口顺延：不重建隧道、不换 token，只重写 ingress 再起。
+                self.provision(self.port)
+                record = self.record or record
+            binary = self._require_binary()
+            env = dict(os.environ)
+            # token 只走环境变量：argv 会被 `ps` 看见。
+            env["TUNNEL_TOKEN"] = record.token
+            proc = subprocess.Popen(
+                [binary, "tunnel", "--no-autoupdate", "run"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                bufsize=1, env=env,
+            )
+            self._proc = proc
+            deadline = time.time() + TUNNEL_START_TIMEOUT
+            ready, tail = False, []
+            while time.time() < deadline:
+                line = proc.stdout.readline() if proc.stdout else ""
+                if not line:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                tail = (tail + [redact(line.rstrip())])[-_LOG_TAIL:]
+                if _REGISTERED in line:
+                    ready = True
+                    break
+            if not ready:
+                self.stop()
+                hint = tail[-1] if tail else "无输出"
+                raise TunnelError(
+                    "TUNNEL_START_FAILED",
+                    f"cloudflared 未注册成功（token 失效或出口被封？）：{hint}",
+                )
+            self.state = TunnelState(running=True, url=record.url, kind="named",
+                                     started_at=time.time(), log_tail=tail)
+            return record.url
+
+    def snapshot(self) -> dict[str, Any]:
+        """面板/诊断视图：只有地址与状态，**没有 token**。"""
+        rec = self.record
+        secrets_map = load_secrets(self.state_dir)
+        return {
+            "running": self.state.running,
+            "kind": self.state.kind or ("named" if rec else ""),
+            "url": self.state.url or (rec.url if rec else ""),
+            "hostname": rec.hostname if rec else "",
+            "provider": rec.provider if rec else "",
+            "error": self.state.error,
+            "log_tail": list(self.state.log_tail)[-8:],
+            "can_provision": bool(secrets_map.get("HERMES_ENROLL_TOKEN")
+                                  or secrets_map.get("HERMES_CF_API_TOKEN")),
+        }

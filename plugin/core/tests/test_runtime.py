@@ -78,15 +78,25 @@ class SingleBridgeTest(unittest.TestCase):
         finally:
             service.stop()
 
-    def test_running_bridge_start_does_not_issue_stale_mode_code(self):
-        """桥已运行时 start(tunnel,...) 不改地址，就别按旧 lan 地址乱出码。"""
+    def test_running_bridge_start_tunnel_reissues_code_for_new_addr(self):
+        """桥已运行时切远程：地址换了，配对码必须跟着换，不能停在局域网地址上。
+
+        旧行为是「桥在跑就什么都不做」，于是面板点「远程」后二维码仍指向局域网；
+        现在外部已就绪的隧道地址会被采纳并重新出码。
+        """
         service = CompanionService(_Host(self.home), hermes_home=self.home)
         try:
             service.start(mode="lan", port=0)
-            service.cancel_pairing()
+            lan_addr = service.state.public_addr
             status = service.start(mode="tunnel", public_addr="https://tunnel.example")
             self.assertTrue(status["running"])
-            self.assertIsNone(status["pairing"])
+            self.assertEqual(status["mode"], "tunnel")
+            self.assertEqual(status["public_addr"], "https://tunnel.example")
+            pairing = status.get("pairing")
+            self.assertIsNotNone(pairing)
+            self.assertEqual(pairing["addr"], "https://tunnel.example")
+            self.assertEqual(pairing["mode"], "tunnel")
+            self.assertNotEqual(pairing["addr"], lan_addr)
         finally:
             service.stop()
 

@@ -8,11 +8,12 @@ from __future__ import annotations
 from typing import Any
 
 from .runtime import CompanionService
+from .provision import is_edge_request
 from .tickets import TicketError
 
 
 def build_router(service: CompanionService):
-    from fastapi import APIRouter, Body, HTTPException
+    from fastapi import APIRouter, Body, HTTPException, Request
 
     router = APIRouter()
 
@@ -20,6 +21,17 @@ def build_router(service: CompanionService):
         status = 409 if exc.code in ("BRIDGE_STOPPED", "ADDR_UNKNOWN") else 502
         return HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
 
+    def _ensure_local(request: Request) -> None:
+        """管理面只认本机：隧道把公网请求伪装成 127.0.0.1，靠 CF 头区分。
+
+        隧道进来时 `socket.remoteAddress` 也是回环，只按它判断等于把
+        「出码 / 撤销设备 / 开通固定地址」搬到公网。出现任何 Cloudflare
+        边缘头即视为非本机（与 DSH 的两道门同一判据）。
+        """
+        if is_edge_request(request.headers):
+            raise HTTPException(status_code=403,
+                                detail={"code": "NOT_LOCAL",
+                                        "message": "管理接口只允许本机访问"})
     @router.get("/status")
     def status() -> dict[str, Any]:
         return service.status()
@@ -32,7 +44,9 @@ def build_router(service: CompanionService):
     # 422 `{"loc": ["query", "body"], "msg": "Field required"}`。
     # 内置 dict 的注解在 globals 里能解析，配合 Body(default=None) 钉在请求体上。
     @router.post("/start")
-    def start(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+    def start(request: Request,
+              body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        _ensure_local(request)
         payload = body or {}
         port: int | None = None
         if payload.get("port") is not None:
@@ -48,12 +62,50 @@ def build_router(service: CompanionService):
         )
 
     @router.post("/stop")
-    def stop() -> dict[str, Any]:
+    def stop(request: Request) -> dict[str, Any]:
+        _ensure_local(request)
         service.stop()
         return {"ok": True, "running": False}
 
+    # ---- 固定地址（远程连接）----
+    @router.get("/tunnel")
+    def tunnel() -> dict[str, Any]:
+        return {"ok": True, **service.tunnel_status()}
+
+    @router.post("/tunnel/provision")
+    def tunnel_provision(request: Request,
+                         body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        _ensure_local(request)
+        raw_port = (body or {}).get("port")
+        port: int | None = None
+        if raw_port is not None:
+            try:
+                port = int(raw_port)
+            except (TypeError, ValueError):
+                port = None
+        try:
+            return {"ok": True, **service.provision_tunnel(port)}
+        except TicketError as exc:
+            raise _wrap(exc) from exc
+
+    @router.post("/tunnel/start")
+    def tunnel_start(request: Request) -> dict[str, Any]:
+        _ensure_local(request)
+        try:
+            return {"ok": True, **service._open_tunnel()}
+        except TicketError as exc:
+            raise _wrap(exc) from exc
+
+    @router.post("/tunnel/stop")
+    def tunnel_stop(request: Request) -> dict[str, Any]:
+        _ensure_local(request)
+        service.stop_tunnel()
+        return {"ok": True, "running": False}
+
     @router.post("/pairing")
-    def pairing(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+    def pairing(request: Request,
+                body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+        _ensure_local(request)
         raw_mode = (body or {}).get("mode")
         try:
             return {"ok": True, **service.issue_pairing(mode=str(raw_mode) if raw_mode else None)}
@@ -75,13 +127,15 @@ def build_router(service: CompanionService):
         return {"ok": True, "sessions": service.sessions(), "count": len(service.sessions())}
 
     @router.delete("/devices/{device_id}")
-    def revoke(device_id: str) -> dict[str, Any]:
+    def revoke(request: Request, device_id: str) -> dict[str, Any]:
+        _ensure_local(request)
         if not service.revoke(device_id):
             raise HTTPException(status_code=404, detail={"code": "DEVICE_NOT_FOUND"})
         return {"ok": True, "revoked": device_id}
 
     @router.delete("/devices")
-    def revoke_all() -> dict[str, Any]:
+    def revoke_all(request: Request) -> dict[str, Any]:
+        _ensure_local(request)
         return {"ok": True, "revoked": service.revoke_all()}
 
     @router.get("/diagnostic")
