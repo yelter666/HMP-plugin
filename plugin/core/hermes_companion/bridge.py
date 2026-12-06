@@ -50,6 +50,14 @@ from .wsproto import (
 
 MAX_BODY = 8 * 1024
 
+# 桥自持的方法表：不经过网关，本进程直接答完。
+# 新增一条就加进这里，别塞 ALLOWED_METHODS —— 转发到上游只会被判「未知方法」。
+_LOCAL_METHODS: dict[str, Any] = {
+    workspace.METHOD: workspace.list_directories,
+    workspace.ARTIFACTS_METHOD: workspace.list_artifacts,
+    workspace.READ_METHOD: workspace.read_file,
+}
+
 
 @dataclass
 class BridgeConfig:
@@ -357,8 +365,9 @@ class _Handler(BaseHTTPRequestHandler):
     def _serve_local(self, raw: str, conn, state: BridgeState) -> bool:
         """桥自持的方法：本地答完，不问上游。
 
-        目前只有一个 —— `workspace.list`（手机端挑新任务的工作目录）。
-        放这里而不是塞进 ALLOWED_METHODS，是因为它根本不经过网关：
+        现在有三条 —— `workspace.list`（挑工作目录）、`workspace.artifacts`
+        （这一回合产出了哪些文件）、`workspace.read`（打开其中一个看内容）。
+        放这里而不是塞进 ALLOWED_METHODS，是因为它们根本不经过网关：
         转发过去只会被上游当作未知方法拒掉。
 
         返回 True 表示这一帧已经处理完毕（无论成功还是报错），调用方跳过转发。
@@ -368,20 +377,23 @@ class _Handler(BaseHTTPRequestHandler):
             msg = json.loads(raw)
         except (TypeError, ValueError):
             return False
-        if not isinstance(msg, dict) or msg.get("method") != workspace.METHOD:
+        if not isinstance(msg, dict):
+            return False
+        method = msg.get("method")
+        handler = _LOCAL_METHODS.get(method)
+        if handler is None:
             return False
 
         msg_id = msg.get("id")
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         try:
-            result = workspace.list_directories(params)
-            frame = {"jsonrpc": "2.0", "id": msg_id, "result": result}
+            frame = {"jsonrpc": "2.0", "id": msg_id, "result": handler(params)}
         except workspace.WorkspaceError as exc:
-            frame = workspace.error_frame(msg_id, exc)
+            frame = workspace.error_frame(msg_id, exc, method)
             state.stats.inc("denied")
-        except Exception:  # noqa: BLE001 - 目录列举失败不该拖垮整条连接
+        except Exception:  # noqa: BLE001 - 读文件失败不该拖垮整条连接
             frame = workspace.error_frame(
-                msg_id, workspace.WorkspaceError("PATH_UNREADABLE", "目录读取失败"))
+                msg_id, workspace.WorkspaceError("PATH_UNREADABLE", "文件读取失败"), method)
         conn.send_text(json.dumps(frame, ensure_ascii=False))
         return True
 

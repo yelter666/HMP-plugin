@@ -257,6 +257,51 @@ class WsBridgeTest(unittest.TestCase):
         self.assertEqual(reply["id"], 8)
         self.assertEqual(reply["error"]["data"]["code"], "PATH_OUTSIDE_HOME")
 
+    def test_workspace_artifacts_and_read_are_answered_locally(self):
+        """产物两个方法同样是桥自持：真端口、真握手，一帧上行都不许有。"""
+        from hermes_companion import workspace
+
+        _, token = self._pair()
+        conn = self._connect(token)
+        self._recv_json(conn)  # ready
+
+        home = Path(tempfile.mkdtemp(prefix="hmp-home-"))
+        original_home = workspace._home
+        workspace._home = lambda: home.resolve()
+        try:
+            (home / "报告.md").write_text("# 复盘\n正文", encoding="utf-8")
+            (home / "calc.py").write_text("print(1)", encoding="utf-8")
+            (home / ".env").write_text("TOKEN=x", encoding="utf-8")
+
+            conn.send_text(json.dumps({
+                "jsonrpc": "2.0", "id": 11, "method": "workspace.artifacts",
+                "params": {"cwd": str(home)}}))
+            listing = self._recv_json(conn)
+            self.assertEqual(listing["id"], 11)
+            names = sorted(item["name"] for item in listing["result"]["entries"])
+            self.assertEqual(names, ["calc.py", "报告.md"], "隐藏文件不该出现")
+
+            conn.send_text(json.dumps({
+                "jsonrpc": "2.0", "id": 12, "method": "workspace.read",
+                "params": {"path": str(home / "报告.md")}}))
+            content = self._recv_json(conn)
+            self.assertEqual(content["id"], 12)
+            self.assertEqual(content["result"]["encoding"], "text")
+            self.assertIn("复盘", content["result"]["text"])
+
+            conn.send_text(json.dumps({
+                "jsonrpc": "2.0", "id": 13, "method": "workspace.read",
+                "params": {"path": str(home / ".env")}}))
+            denied = self._recv_json(conn)
+            self.assertEqual(denied["error"]["data"]["code"], "PATH_DENIED")
+
+            self.assertFalse(
+                any(m.get("method", "").startswith("workspace.")
+                    for m in self.records["received"]),
+                "桥自持方法不该转发到宿主")
+        finally:
+            workspace._home = original_home
+
     def test_server_request_round_trip_and_forged_response_dropped(self):
         _, token = self._pair()
         conn = self._connect(token)

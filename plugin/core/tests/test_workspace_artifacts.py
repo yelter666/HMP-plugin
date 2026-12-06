@@ -1,0 +1,178 @@
+"""`workspace.artifacts` / `workspace.read` 的边界。
+
+这两个方法是手机端**能主动读主机文件**的入口，所以每条约束都得是断言：
+白名单（只看报告与代码）、home 边界（符号链接也不放过）、隐藏文件、
+体积上限、`since` 过滤。约束写在文档里等于没有。
+"""
+from __future__ import annotations
+
+import base64
+import os
+import time
+
+import pytest
+
+from hermes_companion import workspace
+
+
+@pytest.fixture()
+def home(tmp_path, monkeypatch):
+    monkeypatch.setattr(workspace, "_home", lambda: tmp_path)
+    return tmp_path
+
+
+def test_lists_only_allowlisted_extensions(home):
+    (home / "报告.md").write_text("# hi", encoding="utf-8")
+    (home / "calc.py").write_text("print(1)", encoding="utf-8")
+    (home / "notes.docx").write_bytes(b"PK\x03\x04")
+    (home / "secrets.env").write_text("TOKEN=x", encoding="utf-8")
+    (home / "archive.zip").write_bytes(b"PK")
+
+    result = workspace.list_artifacts({"cwd": str(home)})
+
+    names = sorted(item["name"] for item in result["entries"])
+    assert names == ["calc.py", "notes.docx", "报告.md"]
+    assert result["count"] == 3
+    assert "cwd" in result
+
+
+def test_skips_hidden_files_and_junk_dirs(home):
+    (home / ".env").write_text("TOKEN=x", encoding="utf-8")
+    (home / ".ssh").mkdir()
+    (home / ".ssh" / "id_rsa.md").write_text("x", encoding="utf-8")
+    junk = home / "node_modules"
+    junk.mkdir()
+    (junk / "index.js").write_text("x", encoding="utf-8")
+
+    result = workspace.list_artifacts({"cwd": str(home)})
+
+    assert result["entries"] == []
+
+
+def test_newest_first_and_since_filters(home):
+    old = home / "old.md"
+    old.write_text("old", encoding="utf-8")
+    ancient = time.time() - 7 * 86400
+    os.utime(old, (ancient, ancient))
+    new = home / "new.md"
+    new.write_text("new", encoding="utf-8")
+
+    result = workspace.list_artifacts({"cwd": str(home), "since": time.time() - 3600})
+    assert [item["name"] for item in result["entries"]] == ["new.md"]
+
+    everything = workspace.list_artifacts({"cwd": str(home)})
+    assert [item["name"] for item in everything["entries"]] == ["new.md", "old.md"]
+
+
+def test_since_accepts_milliseconds(home):
+    path = home / "a.md"
+    path.write_text("x", encoding="utf-8")
+    result = workspace.list_artifacts({"cwd": str(home), "since": (time.time() - 60) * 1000})
+    assert [item["name"] for item in result["entries"]] == ["a.md"]
+
+
+def test_limit_is_capped(home):
+    for index in range(8):
+        (home / f"r{index}.md").write_text("x", encoding="utf-8")
+    result = workspace.list_artifacts({"cwd": str(home), "limit": 3})
+    assert len(result["entries"]) == 3
+    assert result["truncated"] is True
+    assert result["count"] == 8
+
+
+def test_cwd_outside_home_is_rejected(home, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside")
+    with pytest.raises(workspace.WorkspaceError) as excinfo:
+        workspace.list_artifacts({"cwd": str(outside)})
+    assert excinfo.value.code == "PATH_OUTSIDE_HOME"
+
+
+def test_cwd_is_required(home):
+    with pytest.raises(workspace.WorkspaceError) as excinfo:
+        workspace.list_artifacts({})
+    assert excinfo.value.code == "PATH_REQUIRED"
+
+
+def test_read_returns_text_for_markdown(home):
+    path = home / "报告.md"
+    path.write_text("# 标题\n正文", encoding="utf-8")
+
+    result = workspace.read_file({"path": str(path)})
+
+    assert result["encoding"] == "text"
+    assert result["text"] == "# 标题\n正文"
+    assert result["ext"] == "md"
+    assert result["size"] == len("# 标题\n正文".encode())
+
+
+def test_read_returns_base64_for_binary(home):
+    payload = b"%PDF-1.4 fake"
+    path = home / "r.pdf"
+    path.write_bytes(payload)
+
+    result = workspace.read_file({"path": str(path)})
+
+    assert result["encoding"] == "base64"
+    assert base64.b64decode(result["base64"]) == payload
+
+
+def test_read_rejects_extension_outside_whitelist(home):
+    path = home / "run.sh.bak"
+    path.write_text("rm -rf /", encoding="utf-8")
+    with pytest.raises(workspace.WorkspaceError) as excinfo:
+        workspace.read_file({"path": str(path)})
+    assert excinfo.value.code == "EXT_NOT_ALLOWED"
+
+
+def test_read_rejects_hidden_file_even_with_allowed_ext(home):
+    path = home / ".env.md"
+    path.write_text("x", encoding="utf-8")
+    with pytest.raises(workspace.WorkspaceError) as excinfo:
+        workspace.read_file({"path": str(path)})
+    assert excinfo.value.code == "PATH_DENIED"
+
+
+def test_read_rejects_oversize_text_file(home, monkeypatch):
+    monkeypatch.setattr(workspace, "MAX_TEXT_BYTES", 32)
+    path = home / "big.md"
+    path.write_text("x" * 64, encoding="utf-8")
+    with pytest.raises(workspace.WorkspaceError) as excinfo:
+        workspace.read_file({"path": str(path)})
+    assert excinfo.value.code == "FILE_TOO_LARGE"
+
+
+def test_read_survives_invalid_utf8(home):
+    path = home / "mixed.txt"
+    path.write_bytes(b"ok \xff\xfe bad")
+    result = workspace.read_file({"path": str(path)})
+    assert result["encoding"] == "text"
+    assert "ok" in result["text"]
+
+
+def test_read_rejects_directory(home):
+    (home / "folder.md").mkdir()
+    with pytest.raises(workspace.WorkspaceError) as excinfo:
+        workspace.read_file({"path": str(home / "folder.md")})
+    assert excinfo.value.code == "PATH_NOT_FILE"
+
+
+def test_read_rejects_symlink_escaping_home(home, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside")
+    secret = outside / "id.md"
+    secret.write_text("secret", encoding="utf-8")
+    link = home / "escape.md"
+    try:
+        os.symlink(secret, link)
+    except OSError:
+        pytest.skip("本机不允许建符号链接")
+
+    with pytest.raises(workspace.WorkspaceError) as excinfo:
+        workspace.read_file({"path": str(link)})
+    assert excinfo.value.code == "PATH_OUTSIDE_HOME"
+
+
+def test_error_frame_carries_the_method_name():
+    frame = workspace.error_frame(7, workspace.WorkspaceError("X", "y"), workspace.READ_METHOD)
+    assert frame["id"] == 7
+    assert frame["error"]["data"]["method"] == "workspace.read"
+    assert frame["error"]["data"]["code"] == "X"
