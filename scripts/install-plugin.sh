@@ -66,6 +66,19 @@ if command -v node >/dev/null 2>&1; then
   "
 fi
 
+# 3.5) 启用插件：只拷文件是不够的。宿主对「已安装但未启用」的插件一律回
+#      404 Plugin not found —— 面板能渲染（桌面半在），但所有 REST 全挂，
+#      表现为「桥未启动 + Plugin not found」，极难自查。这里补上，幂等。
+if command -v hermes >/dev/null 2>&1; then
+  if hermes plugins enable hermes-companion >/dev/null 2>&1; then
+    echo "✓ 插件已启用（hermes plugins enable hermes-companion）"
+  else
+    echo "⚠ 自动启用失败，请手动执行：hermes plugins enable hermes-companion"
+  fi
+else
+  echo "⚠ 未找到 hermes 命令，装好后请执行：hermes plugins enable hermes-companion"
+fi
+
 cat <<'NEXT'
 
 下一步（只需做一次）：

@@ -79,6 +79,7 @@ node ../services/tunnel-enroll-hermes/test/enroll-worker.mjs   # 28 通过（零
 
 - 探针与冒烟只读，真端口跑：`python tools/smoke/p1_bridge_smoke.py`
 - 面板打不开：设置 → 能力/插件 → 确认「桌面」开关；仍不行退出并重启 Hermes Desktop（桌面半只在启动与 Rescan 加载）；诊断 `hermes doctor`
+- 面板能开、但顶部一直「桥未启动」且出现 `Plugin not found`：**插件装了没启用**。宿主对未启用插件的 `/api/plugins/<name>/*` 一律回 404，桌面半照样渲染，所以看起来像「桥挂了」。修：`hermes plugins enable hermes-companion`，然后 ⌘K → `Reload desktop plugins`。安装脚本已内置这一步，手动拷贝文件时要自己补。
 
 ## 远程连接（固定地址）
 
