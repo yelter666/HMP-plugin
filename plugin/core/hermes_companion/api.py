@@ -15,6 +15,16 @@ from .tickets import TicketError
 def build_router(service: CompanionService):
     from fastapi import APIRouter, Body, HTTPException, Request
 
+    # 本模块启用了 `from __future__ import annotations`：注解在运行期是字符串，
+    # FastAPI 用端点函数的 __globals__（即本模块 globals）解析。`Request` 只在
+    # 这里局部 import，模块 globals 里没有它 —— 解析失败后 FastAPI 会把
+    # `request: Request` 降级成同名 **必填 query 参数**，于是每个 POST 都回
+    # 422 `{"loc": ["query", "request"], "msg": "Field required"}`。
+    # 把这两个名字注册进模块 globals，只为让注解解析得到；不影响「core 不依赖
+    # fastapi」的承诺（这个分支本来就已经 import fastapi 了）。
+    globals()["Request"] = Request
+    globals()["HTTPException"] = HTTPException
+
     router = APIRouter()
 
     def _wrap(exc: TicketError) -> HTTPException:

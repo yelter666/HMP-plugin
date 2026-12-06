@@ -49,3 +49,23 @@ def test_body_is_optional(suffix: str) -> None:
     """空 body 也要能进（模式缺省交给 service 决定），否则旧客户端会再吃一次 422。"""
     (field,) = _route(suffix).dependant.body_params
     assert not _is_required(field)
+
+
+def test_no_route_wants_request_as_a_query_param() -> None:
+    """`request: Request` 必须由 FastAPI 注入，不能降级成 query 参数。
+
+    真故障现场：本模块 `from __future__ import annotations` 让注解在运行期是字符串，
+    FastAPI 用端点函数的 __globals__ 解析；`Request` 只在 build_router 里局部 import，
+    解析不到就把 `request: Request` 当成**必填** query 参数 —— 每个带管理面的 POST
+    （/start、/stop、/pairing、/tunnel/*）都回 422 `{"loc": ["query", "request"]}`，
+    面板看起来「点不动」。这条断言覆盖全部路由，防的是同一类注解解析失效。
+    """
+    app = FastAPI()
+    app.include_router(build_router(object()), prefix=PREFIX)
+    offenders = [
+        route.path
+        for route in app.routes
+        if "request" in [p.name for p in getattr(route, "dependant", type("_", (), {"query_params": []})).query_params]
+    ]
+    assert not offenders, f"这些路由把 Request 当成了 query 参数：{offenders}"
+
