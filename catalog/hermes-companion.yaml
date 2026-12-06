@@ -6,7 +6,7 @@
 # 合入后 docs 构建会把目录发布成 live JSON，用户无需升级 Hermes 即可搜到。
 name: hermes-companion
 repo: https://github.com/yelter666/HMP-plugin
-sha: 413a5919794df4f3b90dcf0a87b762681f3a1581
+sha: ae25540040119d92efaa0db8dfff4d5ecc22f5a6
 subdir: plugin
 description: Pair an iPhone or iPad with this Hermes host over LAN or tunnel; scan a QR code and run sessions from the phone.
 maintainer: yelter666
