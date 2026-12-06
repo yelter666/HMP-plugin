@@ -55,29 +55,31 @@ Content-Type: application/json
 
 ## 部署 runbook
 
-前置：`npx wrangler` 可用，`wrangler login` 已登入 `yelter@qq.com` 所在账号
-（`ACCOUNT_ID=bb53f02d73b7b0722fca9cbe23bdf10f`，zone `aimobile.top` = `2a7c2f45c2cb812615b568d399f5def9`）。
+前置：`npx wrangler` 可用，且 API Token 具备 `Account.Tunnel:Edit`、`Zone.DNS:Edit`、
+`Workers Scripts:Edit`（自定义域还需 `Workers Custom Domains`/`Zone.DNS:Edit`）。
 
 ```bash
 cd services/tunnel-enroll-hermes
-npm install
 
 # 1) 本地零网络自测（不开 Cloudflare 账号也能跑）
 npm test
 
-# 2) 灌 secret（不写进 wrangler.toml，不落盘到仓库）
-npx wrangler secret put ENROLL_TOKENS   # 逗号分隔，可放多枚；撤销=换新值重灌
-npx wrangler secret put CF_API_TOKEN    # 仅 Zone.DNS:Edit + Account.Tunnel:Edit（建议为本服务单发一枚）
+# 2) 部署（token 走环境变量，不落盘）
+export CLOUDFLARE_API_TOKEN=...
+export CLOUDFLARE_ACCOUNT_ID=bb53f02d73b7b0722fca9cbe23bdf10f
+npx wrangler deploy        # 会一并创建 hermes-enroll.aimobile.top 的自定义域
 
-# 3) 首次部署 + 绑定自定义域名
-npx wrangler deploy
-#    routes 里已是 custom_domain = true，wrangler 会自动建 DNS 记录并签证书；
-#    若该域名此前被别的 Worker/记录占用会报错，需先清掉旧记录。
+# 3) 灌 secret（不写进 wrangler.toml，不落仓库）
+echo "tokenA,tokenB" | npx wrangler secret put ENROLL_TOKENS
+echo "$CLOUDFLARE_API_TOKEN" | npx wrangler secret put CF_API_TOKEN
 
 # 4) 冒烟
 curl -s https://hermes-enroll.aimobile.top/health
 # → {"ok":true,"service":"hermes-tunnel-enroll","prefix":"hermes"}
 ```
+
+**2026-12-06 已部署**：Worker `hermes-tunnel-enroll` + 自定义域 `hermes-enroll.aimobile.top`，
+两枚 secret 已灌。本机固定地址为 `https://hermes-2ec2f3c918.aimobile.top`。
 
 ## 主机侧配置
 
@@ -108,6 +110,11 @@ HERMES_ENROLL_TOKEN=<与 Worker 的 ENROLL_TOKENS 里某一枚相同>
 * 隧道入口到插件桥的请求会带 `CF-Connecting-IP` / `CF-Ray` / `CF-Visitor` / `CF-IPCountry`，
   插件用 `provision.is_edge_request()` 判「非本机」并拒掉 `/start`、`/stop`、`/pairing` 等
   控制类接口——固定地址只开放数据面，不开放控制面。
+* **UA 是硬约束**：`aimobile.top` 的浏览器完整性检查会拦默认 UA `Python-urllib/3.x`
+  （`403 error code: 1010`）。实测：同一枚 enroll 凭证，`curl` → 200，裸 urllib → 403，
+  iPhone Safari / URLSession UA → 200。所以 `provision.py` 固定发
+  `Hermes-Companion/<version>`；换域名或换 WAF 策略时要么沿用这个 UA，要么给该路由开例外。
+  这也意味着**任何第三方用裸 python-urllib 调本服务都会被挡**——插件是唯一客户端，可以接受。
 
 ## 测试覆盖
 

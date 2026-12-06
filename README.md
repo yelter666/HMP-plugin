@@ -110,10 +110,21 @@ https://hermes-8f3a91c2d4.aimobile.top     ← 首次开通后固定，重启不
 两条都配时方案 A 优先（`provisioner_from()`）。模板见
 `services/tunnel-enroll-hermes/cloudflare.env.example`，Worker 部署见同目录 `README.md`。
 
+**cloudflared 从哪来**：按 `HERMES_CLOUDFLARED` 环境变量 → `PATH` → 常见私有缓存的顺序找
+（含 `/opt/homebrew/bin`、`/usr/local/bin`，以及其它工具已经装好的副本
+`~/.dsh/cloudflared/<ver>/<os>-<arch>/cloudflared`、wrangler 的版本缓存）。
+GUI 应用启动的进程继承不到用户 shell 的 `PATH`，「我明明装了却说没装」基本都是这个原因；
+`GET /tunnel` 的 `binary` 字段会直接告诉你它用的是哪一个可执行文件。
+
 **控制面不外露**：经隧道进来的请求 `remoteAddress` 是 `127.0.0.1`，插件靠
 `CF-Connecting-IP` / `CF-Ray` / `CF-Visitor` / `CF-IPCountry` 判「非本机」
 （`provision.is_edge_request()`），拒掉 `/start`、`/stop`、`/pairing`、`/revoke` 等接口并回
 403 `NOT_LOCAL`。固定地址只开放数据面，不开放控制面。
+
+**User-Agent 是硬要求**：`aimobile.top` 这个 zone 开着浏览器完整性检查，默认 UA
+`Python-urllib/3.x` 会被挡（`403 error code: 1010`）——同一枚凭证用 `curl` 200、用裸 urllib
+403，差别只在 UA。开通器固定发 `Hermes-Companion/<version>`；自建 Worker 换域名时要么
+沿用这个 UA，要么在 WAF 上为该路由开例外。
 
 ## 目录上架与风险披露
 
