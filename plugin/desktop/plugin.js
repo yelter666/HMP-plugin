@@ -184,6 +184,12 @@ function CompanionPane() {
 
   const start = async nextMode =>
     act(async () => {
+      // 远程：先把固定地址分配好（幂等，重复点不会重建隧道），再起命名隧道。
+      // 没配开通凭据的机器后端会退回 quick tunnel：照旧能连，只是地址会漂移。
+      if (nextMode === 'tunnel' && status && status.tunnel && status.tunnel.can_provision
+          && !status.tunnel.hostname) {
+        await getApi().rest('/tunnel/provision', { method: 'POST', body: {} })
+      }
       const started = await getApi().rest('/start', { method: 'POST', body: { mode: nextMode } })
       // 新后端 start() 自动出码；旧进程没有这一步时显式补一次，别让用户对着
       // 「先选一种连接方式」干等。只补一次，且已有有效码就不覆盖。
@@ -252,6 +258,22 @@ function CompanionPane() {
           })
         ]
       }),
+
+      // 固定地址：只在已分配时出现，避免给没配开通凭据的用户一个死入口。
+      status && status.tunnel && status.tunnel.hostname
+        ? jsxs('div', {
+            className: 'flex items-center justify-between px-1 text-[0.6875rem] text-(--ui-text-tertiary)',
+            children: [
+              jsx('span', { children: `${t('fixedAddr')} · ${status.tunnel.hostname}` }),
+              jsx('button', {
+                type: 'button',
+                className: 'hover:text-foreground',
+                onClick: () => copy(status.tunnel.url || `https://${status.tunnel.hostname}`),
+                children: t('copyAddr')
+              })
+            ]
+          })
+        : null,
 
       // 配对：左边二维码，右边码与链接。
       // 二维码由后端生成（data URI），面板只负责显示——插件 SDK 没有画图能力，
@@ -448,6 +470,8 @@ export default {
         lanHint: '同一 Wi-Fi，手机直连',
         tunnel: '远程',
         tunnelHint: '外网访问，需要隧道',
+        fixedAddr: '固定地址',
+        copyAddr: '复制地址',
         pairCode: '配对码',
         refresh: '重新生成',
         codeLeft: sec => `${sec}s 后失效`,
@@ -473,6 +497,8 @@ export default {
         lanHint: 'Same Wi-Fi, direct',
         tunnel: 'Remote',
         tunnelHint: 'WAN, needs a tunnel',
+        fixedAddr: 'Fixed address',
+        copyAddr: 'Copy address',
         pairCode: 'Pairing code',
         refresh: 'Regenerate',
         codeLeft: sec => `expires in ${sec}s`,
