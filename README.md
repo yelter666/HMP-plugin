@@ -29,13 +29,14 @@ iPhone / iPad ──dt_ 设备令牌（LAN / 隧道）──► 桥（0.0.0.0:31
 | 目录 | 内容 |
 |---|---|
 | `plugin/core/hermes_companion/` | 宿主无关核心：配对 / 设备 / 票据 / 桥 / WS 透传 / 建任务策略 / 隧道 / 双宿主适配器 |
-| `plugin/core/tests/` | 109 项单测 + 1 跳过（`python -m pytest`） |
+| `plugin/core/tests/` | 128 项单测 + 1 跳过（`python -m pytest`） |
 | `plugin/plugin.yaml` | 插件清单（`kind: standalone`，`requires_hermes >= 0.23`） |
 | `plugin/desktop/plugin.js` | 渲染进程半：侧栏导航「Hermes移动伴侣」+ 面板 UI，纯 ESM |
 | `plugin/dashboard/plugin_api.py` | 面板后端薄壳：同进程内起桥、出码、取设备列表 |
 | `scripts/install-plugin.sh` | 安装到 `$HERMES_HOME`，并同步 desktop 半的副本与版本指纹 |
 | `tools/spikes/` | P0/P1 只读探针（surface、鉴权门、CLI 会话同源） |
 | `tools/smoke/` | 桥冒烟（真端口 10 项）+ M2 真实网关链路（`p2_ws_real_smoke.py`） |
+| `services/tunnel-enroll-hermes/` | 固定地址开通服务（Cloudflare Worker，`hermes-enroll.aimobile.top`）；与 DSH 的 `dsh-tunnel-enroll` 完全隔离 |
 
 ## 从市场安装（用户路径，无需本地脚本）
 
@@ -72,11 +73,47 @@ HERMES_HOME=/path/to/home bash scripts/install-plugin.sh   # 装到指定 HERMES
 
 ```bash
 cd plugin/core
-python -m pytest          # 109 passed, 1 skipped
+python -m pytest          # 128 passed, 1 skipped
+node ../services/tunnel-enroll-hermes/test/enroll-worker.mjs   # 28 通过（零网络）
 ```
 
 - 探针与冒烟只读，真端口跑：`python tools/smoke/p1_bridge_smoke.py`
 - 面板打不开：设置 → 能力/插件 → 确认「桌面」开关；仍不行退出并重启 Hermes Desktop（桌面半只在启动与 Rescan 加载）；诊断 `hermes doctor`
+
+## 远程连接（固定地址）
+
+面板上有两种连接方式：**局域网**（同一 Wi-Fi，手机直连 `http://<mac>:3181`）与**远程**。
+选远程时插件保证地址长期不变：
+
+```
+https://hermes-8f3a91c2d4.aimobile.top     ← 首次开通后固定，重启不漂移
+```
+
+生命周期（`tunnel.py` 的 `TunnelManager`）：
+
+1. `POST /tunnel/provision` → 开通器分配/复用命名隧道，落 `$HERMES_HOME/companion/tunnel-named.json`（0600）。
+   **幂等**：同一台机器重复点不会重建隧道、不会换域名，端口漂移只重写 ingress。
+2. `POST /tunnel/start` → 以 `TUNNEL_TOKEN` 环境变量（不进 argv）拉起
+   `cloudflared tunnel run`，就绪判据是日志出现 `Registered tunnel connection`。
+3. 面板在连接方式下方显示「固定地址 · hermes-xxxx.aimobile.top」并可一键复制。
+
+没有开通凭据的机器不会看到那一行，选远程会退到 quick tunnel
+（`https://<random>.trycloudflare.com`，地址每次重启都变）——**先能连，再谈固定地址**。
+
+开通凭据放在 `$HERMES_HOME/companion/cloudflare.env`（0600），两种方案二选一：
+
+| 方案 | 需要填 | 适用 |
+| --- | --- | --- |
+| **A · 宿主分发**（推荐） | `HERMES_ENROLL_TOKEN` | 普通用户，不需要任何 Cloudflare 账号 |
+| **B · 自管直连** | `HERMES_CF_API_TOKEN` + `ACCOUNT_ID` + `ZONE_ID` | 自己就是 zone owner |
+
+两条都配时方案 A 优先（`provisioner_from()`）。模板见
+`services/tunnel-enroll-hermes/cloudflare.env.example`，Worker 部署见同目录 `README.md`。
+
+**控制面不外露**：经隧道进来的请求 `remoteAddress` 是 `127.0.0.1`，插件靠
+`CF-Connecting-IP` / `CF-Ray` / `CF-Visitor` / `CF-IPCountry` 判「非本机」
+（`provision.is_edge_request()`），拒掉 `/start`、`/stop`、`/pairing`、`/revoke` 等接口并回
+403 `NOT_LOCAL`。固定地址只开放数据面，不开放控制面。
 
 ## 目录上架与风险披露
 
@@ -85,14 +122,14 @@ python -m pytest          # 109 passed, 1 skipped
 在对应 checkout 跑 `hermes plugins validate plugin --install-deps --json` → 由仓库 owner 提 PR
 等待人审。目录只接受人审条目，没有自助注册；每次改 pin 都是新 PR。
 
-`validate` 会在 `security scan` 报 3 条 `caution`（`constants.py:47`、`tunnel.py:62/85`
-的 `tunnel_service`）：远程连接会拉起 `cloudflared tunnel --url ... --no-autoupdate`。
+`validate` 会在 `security scan` 报 5 条 `caution`（`constants.py:47`、`provision.py:314`、
+`tunnel.py:81/111/207` 的 `tunnel_service`）：远程连接会拉起 `cloudflared tunnel`。
 这不是 dangerous，但审阅者会逐条看，所以在此如实披露运行时行为：
 
 - **网络**：桥监听 `0.0.0.0:3181–3185`（本机局域网可达）；选择远程连接时启动 cloudflared 隧道，流量经 Cloudflare；不向第三方服务上报遥测。
-- **子进程**：`hermes gateway tickets --serve --json`（取票）、`hermes gateway attach --start`（CLI 宿主）、`cloudflared tunnel`（可选远程）。
-- **文件**：只在 `$HERMES_HOME/companion/` 下写本插件自己的设备/配对状态；`workspace.list` 只读列举宿主主目录内的目录，限定主目录、单层 200 条封顶、跳过隐藏项。
-- **凭据**：设备令牌留在手机 Keychain；插件不读取 `.env`、`auth.json`、浏览器或其他厂商的凭据存储，也不保存 Hermes 账户令牌。
+- **子进程**：`hermes gateway tickets --serve --json`（取票）、`hermes gateway attach --start`（CLI 宿主）、`cloudflared tunnel run`（命名隧道，token 走 `TUNNEL_TOKEN` 环境变量不进 argv）/ `cloudflared tunnel --url`（无凭据时的 quick 兜底）。
+- **文件**：只在 `$HERMES_HOME/companion/` 下写本插件自己的设备/配对/隧道状态；`workspace.list` 只读列举宿主主目录内的目录，限定主目录、单层 200 条封顶、跳过隐藏项。
+- **凭据**：设备令牌留在手机 Keychain；**隧道 token 只存在本机 `companion/tunnel-named.json`（0600）**，不进日志、不进面板响应、不进诊断包（`snapshot()` 明确过滤）；开通凭据读自 `companion/cloudflare.env`（0600）或同名环境变量；插件不读取 `.env`、`auth.json`、浏览器或其他厂商的凭据存储，也不保存 Hermes 账户令牌。
 - **审批**：插件不自动批准任何宿主操作，不改动 Hermes 核心行为，桌面半只用官方 plugin SDK 的公开插槽。
 
 ## 与移动端仓库的关系
