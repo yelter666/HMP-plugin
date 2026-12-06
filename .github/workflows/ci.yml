@@ -55,6 +55,19 @@ jobs:
               });
           "
 
+  enroll-worker:
+    name: 开通服务 · hermes-tunnel-enroll 合约测试
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      # 零网络：用注入的 fetchImpl 模拟 Cloudflare API，不发真实请求、不需要任何 secret。
+      - name: node test/enroll-worker.mjs
+        working-directory: services/tunnel-enroll-hermes
+        run: node test/enroll-worker.mjs
+
   install-script:
     name: 安装脚本 · 装到临时 HERMES_HOME 并核对产物
     runs-on: ubuntu-latest

@@ -25,6 +25,9 @@ htmlcov/
 *.log
 tmp/
 .tmp/
+node_modules/
+.wrangler/
+.dev.vars
 
 # 编辑器
 .vscode/

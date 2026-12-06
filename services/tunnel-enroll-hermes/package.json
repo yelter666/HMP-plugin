@@ -1,0 +1,16 @@
+{
+  "name": "hermes-tunnel-enroll",
+  "version": "1.0.0",
+  "private": true,
+  "description": "固定地址开通服务（hermes）：插件主机凭 enroll 凭证换 hermes-xxxxxxxxxx.aimobile.top 隧道三件套（子域 + tunnelId + tunnel token），用户全程不需要任何 Cloudflare 账号。zone 级 API Token 只存在于 Worker secret。与 DSH 的 dsh-tunnel-enroll 完全隔离。",
+  "type": "module",
+  "main": "src/worker.mjs",
+  "scripts": {
+    "test": "node test/enroll-worker.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.166.0"
+  }
+}
