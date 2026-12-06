@@ -35,6 +35,11 @@ const getApi = () => api
  */
 function describeError(exc) {
   const raw = String((exc && exc.message) || exc || '')
+  // 宿主对「插件存在但没启用」一律回 404 Plugin not found，面板只看到这五个单词，
+  // 用户完全不知道下一步该做什么。这条文案必须给出可执行的动作。
+  if (/Plugin not found|plugin_not_found/i.test(raw)) {
+    return '插件未启用：终端执行 hermes plugins enable hermes-companion 后，⌘K 搜 “Reload desktop plugins”'
+  }
   const brace = raw.indexOf('{')
   if (brace < 0) return raw
   let payload
