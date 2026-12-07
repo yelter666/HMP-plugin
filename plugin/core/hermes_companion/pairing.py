@@ -192,12 +192,18 @@ class PairingOffer:
 
 
 class PairingPool:
-    """进程内出码池。同一时刻只应有一个活跃码——多码会让「哪个才对」变成猜测。"""
+    """进程内出码池：局域网与远程各留一张，互不覆盖。
+
+    为什么不能共用一张：面板现在同时展示两张二维码，用户可能先扫远程再扫局域网。
+    单码池里第二张会把第一张静默作废，手机拿到旧二维码只会得到 PAIRING_NONE。
+    每条通道仍保持「同一时刻只有一个活跃码」的语义——多码会让「哪个才对」变成猜测。
+    """
 
     def __init__(self) -> None:
-        self._offer: PairingOffer | None = None
-        self._suppressed = False  # 显式 cancel_pairing() 后不再自动补码
-        # 已核销/过期的码只留摘要：手机扫到旧二维码时要给出精确原因，
+        self._offers: dict[str, PairingOffer] = {}
+        self._suppressed: dict[str, bool] = {}
+        self._default_mode = _MODE_LAN
+        # 已核销/过期/被替换的码只留摘要：手机扫到旧二维码时要给出精确原因，
         # 而不是含糊的「没有可用码」。不保存明文配对码，且只留一小段时间。
         self._retired: dict[str, tuple[float, str]] = {}
 
@@ -211,48 +217,78 @@ class PairingPool:
         cutoff = now - PAIRING_TTL_SECONDS * 2
         self._retired = {k: v for k, v in self._retired.items() if v[0] >= cutoff}
 
-    @property
-    def current(self) -> PairingOffer | None:
-        # 锁死的码虽然还留在池里（为了给出 PAIRING_LOCKED 的精确错误），
-        # 但不再是「可展示/可复用」的活跃码：status() 不再展示它。
-        if self._offer and not self._offer.usable:
-            return None
-        return self._offer
+    def current_for(self, mode: str) -> PairingOffer | None:
+        """某条通道当前可展示的码；锁死/过期/核销都不算。"""
+        offer = self._offers.get(mode)
+        return offer if offer and offer.usable else None
 
     @property
-    def needs_refresh(self) -> bool:
-        """面板可自动补码的情形：已核销/已过期/临期。
+    def current(self) -> PairingOffer | None:
+        """旧调用方视角：当前主通道的码。新代码请用 current_for(mode)。"""
+        return self.current_for(self._default_mode)
+
+    def needs_refresh_for(self, mode: str) -> bool:
+        """该通道可自动补码的情形：已核销/已过期/临期。
         显式取消与尝试次数锁定都必须保持「无可用码」，不能被自动补码覆盖。"""
-        offer = self._offer
-        if self._suppressed or offer is None:
+        offer = self._offers.get(mode)
+        if self._suppressed.get(mode) or offer is None:
             return False
         if offer.attempts >= PAIRING_MAX_ATTEMPTS:
             return False
         return offer.redeemed or offer.expired() or offer.remaining <= 30
 
+    @property
+    def needs_refresh(self) -> bool:
+        """旧调用方视角：当前主通道是否需要补码。"""
+        return self.needs_refresh_for(self._default_mode)
+
     def issue(self, *, mode: str, addr: str, install_id: str,
               lan: str | None = None, host_name: str = "") -> PairingOffer:
-        self._suppressed = False
-        self._offer = PairingOffer(
+        if mode not in _MODES:
+            raise ValueError(f"mode 必须是 {_MODES} 之一，收到 {mode!r}")
+        old = self._offers.get(mode)
+        if old and old.usable:
+            # 同一通道重新出码：旧二维码不能继续用，但要给「已更新」的精确提示。
+            self._retire(old, "PAIRING_SUPERSEDED")
+        self._offers[mode] = PairingOffer(
             code=new_code(), mode=mode, addr=addr, lan=lan,
             install_id=install_id, host_name=host_name,
         )
-        return self._offer
+        self._suppressed[mode] = False
+        self._default_mode = mode
+        return self._offers[mode]
 
     def consume(self, code: str, *, install_id: str | None = None) -> PairingOffer:
-        # 直接读 _offer 而不是 current：锁死的码仍要走 redeem() 才能给出
-        # PAIRING_LOCKED，而不是含糊的 PAIRING_NONE。
-        offer = self._offer
+        # 两张码并存：按码反查属于哪条通道，而不是只读「当前主通道」。
+        # 锁死的码也留在 _offers 里，仍要走 redeem() 才能给出 PAIRING_LOCKED。
         digest = self._digest(code)
+        offer = next((item for item in self._offers.values()
+                      if self._digest(item.code) == digest), None)
         retired = self._retired.get(digest)
-        if offer is None or offer.redeemed or offer.expired():
+        # 已核销/已过期/已锁死的码：优先用退休摘要给出精确原因，别再走 redeem。
+        if offer is not None and not offer.usable and retired:
+            raise self._retired_error(retired[1])
+        if offer is None:
             if retired:
                 raise self._retired_error(retired[1])
-            raise PairingError(
-                "PAIRING_NONE",
-                "当前没有可用的配对码，请在电脑插件面板点「重新生成」后再扫",
-                retryable=True,
-            )
+            # 错码要计入当前所有活跃码的失败次数（客户端不一定声明通道）。
+            # 否则两张码并存时，猜错一次不会触发限次，暴力破解成本直接归零。
+            active = [item for item in self._offers.values() if item.usable]
+            if not active:
+                raise PairingError(
+                    "PAIRING_NONE",
+                    "当前没有可用的配对码，请在电脑插件面板点「重新生成」后再扫",
+                    retryable=True,
+                )
+            errors: list[PairingError] = []
+            for item in active:
+                try:
+                    item.redeem(code, install_id=install_id)
+                except PairingError as exc:
+                    errors.append(exc)
+                    if exc.code in ("PAIRING_ALREADY_USED", "PAIRING_EXPIRED", "PAIRING_LOCKED"):
+                        self._retire(item, exc.code)
+            raise errors[0]
         try:
             offer.redeem(code, install_id=install_id)
         except PairingError as exc:
@@ -268,10 +304,18 @@ class PairingPool:
         if reason == "PAIRING_ALREADY_USED":
             # 桥接口历史契约：重复消费仍报 PAIRING_NONE，只把文案说清楚。
             return PairingError("PAIRING_NONE", f"这个配对码已经用过一次，{hint}", retryable=True)
+        if reason == "PAIRING_SUPERSEDED":
+            return PairingError("PAIRING_NONE",
+                                "这个配对码已被新版替换，请扫面板上的新二维码", retryable=True)
         if reason == "PAIRING_EXPIRED":
             return PairingError("PAIRING_EXPIRED", f"配对码已过期（5 分钟有效），{hint}", retryable=True)
         return PairingError("PAIRING_LOCKED", f"配对码尝试次数过多，{hint}", retryable=True)
 
-    def clear(self) -> None:
-        self._offer = None
-        self._suppressed = True
+    def clear(self, mode: str | None = None) -> None:
+        """不传 mode = 全清（停止连接）；传 mode = 只清那一条通道。"""
+        if mode is None:
+            self._offers.clear()
+            self._suppressed = {name: True for name in _MODES}
+            return
+        self._offers.pop(mode, None)
+        self._suppressed[mode] = True

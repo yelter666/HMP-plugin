@@ -160,5 +160,40 @@ class OfferTest(unittest.TestCase):
         self.assertFalse(pool.needs_refresh)
 
 
+class DualModePoolTest(unittest.TestCase):
+    """两条通道各一张码：面板同时展示时不能互相顶掉。"""
+
+    def test_two_offers_coexist_and_both_redeem(self):
+        pool = PairingPool()
+        lan = pool.issue(mode="lan", addr="http://192.168.1.8:3181", install_id="i")
+        tunnel = pool.issue(mode="tunnel", addr="https://hermes-x.aimobile.top",
+                            lan="http://192.168.1.8:3181", install_id="i")
+        self.assertNotEqual(lan.code, tunnel.code)
+        self.assertEqual(pool.current_for("lan").code, lan.code)
+        self.assertEqual(pool.current_for("tunnel").code, tunnel.code)
+        self.assertEqual(pool.consume(lan.code).mode, "lan")
+        # 局域网码核销后，远程码仍可兑。
+        self.assertEqual(pool.consume(tunnel.code).mode, "tunnel")
+
+    def test_reissue_one_mode_keeps_the_other(self):
+        pool = PairingPool()
+        lan = pool.issue(mode="lan", addr="http://a:1", install_id="i")
+        tunnel = pool.issue(mode="tunnel", addr="https://t.example", install_id="i")
+        fresh_lan = pool.issue(mode="lan", addr="http://a:1", install_id="i")
+        self.assertEqual(pool.current_for("tunnel").code, tunnel.code)
+        self.assertEqual(pool.current_for("lan").code, fresh_lan.code)
+        with self.assertRaises(PairingError) as ctx:
+            pool.consume(lan.code)
+        self.assertIn("新版替换", ctx.exception.message)
+
+    def test_clear_one_mode_keeps_the_other(self):
+        pool = PairingPool()
+        lan = pool.issue(mode="lan", addr="http://a:1", install_id="i")
+        tunnel = pool.issue(mode="tunnel", addr="https://t.example", install_id="i")
+        pool.clear("lan")
+        self.assertIsNone(pool.current_for("lan"))
+        self.assertEqual(pool.current_for("tunnel").code, tunnel.code)
+
+
 if __name__ == "__main__":
     unittest.main()

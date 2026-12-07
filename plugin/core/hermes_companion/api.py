@@ -117,14 +117,22 @@ def build_router(service: CompanionService):
                 body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
         _ensure_local(request)
         raw_mode = (body or {}).get("mode")
+        mode = str(raw_mode) if raw_mode else None
+        if mode is not None and mode not in ("lan", "tunnel"):
+            raise HTTPException(status_code=400, detail={
+                "code": "MODE_UNKNOWN", "message": "mode 只能是 lan 或 tunnel"})
         try:
-            return {"ok": True, **service.issue_pairing(mode=str(raw_mode) if raw_mode else None)}
+            return {"ok": True, **service.issue_pairing(mode=mode)}
         except TicketError as exc:
             raise _wrap(exc) from exc
 
     @router.delete("/pairing")
-    def cancel_pairing() -> dict[str, Any]:
-        service.cancel_pairing()
+    def cancel_pairing(mode: str | None = None) -> dict[str, Any]:
+        """不传 mode = 全清；传 mode 只清那一条通道。"""
+        if mode is not None and mode not in ("lan", "tunnel"):
+            raise HTTPException(status_code=400, detail={
+                "code": "MODE_UNKNOWN", "message": "mode 只能是 lan 或 tunnel"})
+        service.cancel_pairing(mode)
         return {"ok": True, "pairing": None}
 
     @router.get("/devices")

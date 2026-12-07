@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -51,10 +53,15 @@ class BridgeTest(unittest.TestCase):
         self.tmp.cleanup()
 
     # ---- helpers ----
-    def _req(self, method: str, path: str, body: dict | None = None, token: str | None = None):
+    def _req(self, method: str, path: str, body: dict | None = None, token: str | None = None,
+             host: str | None = None, headers: dict | None = None):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.base + path, data=data, method=method)
         req.add_header("Content-Type", "application/json")
+        if host:
+            req.add_header("Host", host)
+        for name, value in (headers or {}).items():
+            req.add_header(name, value)
         if token:
             req.add_header("Authorization", f"Bearer {token}")
         try:
@@ -122,6 +129,36 @@ class BridgeTest(unittest.TestCase):
         status, body = self._req("GET", "/v1/nope")
         self.assertEqual(status, 404)
         self.assertEqual(body["error"]["code"], "NOT_FOUND")
+
+    def test_untrusted_host_is_rejected(self):
+        """DNS rebinding：浏览器把任意域名指到 127.0.0.1 也不能操作桥。"""
+        status, body = self._req("GET", "/health", host="evil.example.com")
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"]["code"], "BRIDGE_HOST_UNTRUSTED")
+
+    def test_cloudflare_access_guard_only_applies_to_remote_requests(self):
+        """Access 是远程域名额外一层；本机 LAN 扫码不能被它挡住。"""
+        env = {
+            "HERMES_TUNNEL_REQUIRE_ACCESS": "1",
+            "HERMES_TUNNEL_ACCESS_EMAIL": "me@example.com",
+        }
+        with patch.dict(os.environ, env, clear=False):
+            self.assertEqual(self._req("GET", "/health")[0], 200)
+            status, body = self._req("GET", "/health", headers={"CF-Ray": "test-ray"})
+            self.assertEqual(status, 403)
+            self.assertEqual(body["error"]["code"], "BRIDGE_ACCESS_DENIED")
+            status, _ = self._req("GET", "/health", headers={
+                "CF-Ray": "test-ray",
+                "CF-Access-Authenticated-User-Email": "ME@example.com",
+            })
+            self.assertEqual(status, 200)
+
+    def test_tunnel_host_from_pairing_is_trusted(self):
+        """远程二维码里的域名必须能进桥——否则隧道 200、WS 403。"""
+        self.state.tunnel_addr = "https://hermes-abcd1234.aimobile.top"
+        status, body = self._req("GET", "/health", host="hermes-abcd1234.aimobile.top")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
 
 
 if __name__ == "__main__":

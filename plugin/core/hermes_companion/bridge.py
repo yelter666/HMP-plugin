@@ -11,13 +11,16 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import PROTOCOL_VERSION, __version__
 from .constants import (
@@ -32,8 +35,13 @@ from .constants import (
     WS_PING_TIMEOUT_SECONDS,
     WS_PROTOCOL,
     WS_TOKEN_PROTOCOL_PREFIX,
+    TUNNEL_ACCESS_CLIENT_ID_ENV,
+    TUNNEL_ACCESS_CLIENT_SECRET_ENV,
+    TUNNEL_ACCESS_EMAIL_ENV,
+    TUNNEL_ACCESS_REQUIRED_ENV,
 )
 from .devices import DeviceRegistry
+from .provision import is_edge_request
 from .hosts.base import HostAdapter
 from .pairing import PairingError, PairingPool
 from .proxy import RpcPolicy, Stats
@@ -49,6 +57,49 @@ from .wsproto import (
 )
 
 MAX_BODY = 8 * 1024
+
+# 额外可信主机名（逗号分隔）：自建反代 / 企业域名时用。
+# 默认只认回环、私网 IP、当前配对里的 LAN / 隧道主机名与 *.trycloudflare.com，
+# 目的就是挡住 DNS rebinding —— 浏览器把任意域名指到 127.0.0.1 也不能操作桥。
+_ALLOWED_HOST_ENV = "HERMES_COMPANION_ALLOWED_HOSTS"
+_TUNNEL_HOST_SUFFIXES = (".trycloudflare.com",)
+
+
+def _hostname(value: str) -> str:
+    """从 Host 头或完整 URL 里取主机名；IPv6 方括号与端口一并处理。"""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    target = raw if "://" in raw else "//" + raw
+    try:
+        return (urlsplit(target).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def host_is_trusted(host_header: str, state: "BridgeState") -> bool:
+    """Host 白名单：回环 / 私网 / 当前通道地址 / 显式白名单。"""
+    host = _hostname(host_header)
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_loopback or ip.is_private or ip.is_link_local:
+            return True
+    except ValueError:
+        pass
+    extra = {name.strip().lower().rstrip(".")
+             for name in os.environ.get(_ALLOWED_HOST_ENV, "").split(",") if name.strip()}
+    if host in extra:
+        return True
+    current = {_hostname(addr) for addr in (state.lan_addr, state.public_addr, state.tunnel_addr)}
+    current.discard("")
+    if host in current:
+        return True
+    return any(host.endswith(suffix) for suffix in _TUNNEL_HOST_SUFFIXES)
+
 
 # 桥自持的方法表：不经过网关，本进程直接答完。
 # 新增一条就加进这里，别塞 ALLOWED_METHODS —— 转发到上游只会被判「未知方法」。
@@ -85,6 +136,9 @@ class BridgeState:
         self.port: int | None = None
         self.public_addr = ""
         self.lan_addr = ""
+        # 远程地址与局域网地址并存：双码面板要给两条通道各出一张二维码，
+        # 不能再用 public_addr 同时表示「当前主地址」和「隧道地址」。
+        self.tunnel_addr = ""
         self.started_at = time.time()
         self.lock = threading.RLock()
         self._last_flush = time.time()
@@ -130,12 +184,28 @@ class BridgeState:
             self._last_flush = now
             self.registry.flush()
 
-    def issue_pairing(self) -> dict[str, Any]:
-        if not self.public_addr:
-            raise TicketError("ADDR_UNKNOWN", "还没有可用地址：请先在面板里开启局域网或远程")
+    def issue_pairing(self, mode: str | None = None) -> dict[str, Any]:
+        """按通道出码；不传 mode 时沿用当前主通道（兼容旧调用）。
+
+        两张码必须各自带对地址：局域网码只写 LAN 地址，远程码主地址写隧道域名、
+        同时把 LAN 放进 `lan=` 供 App 在隧道失效时兜底。
+        """
+        target = mode or self.mode
+        if target not in ("lan", "tunnel"):
+            raise TicketError("MODE_UNKNOWN", f"未知连接方式：{target}")
+        if target == "lan":
+            # 兼容旧调用方：只设过 public_addr 且主通道是 LAN 时，它就是 LAN 地址。
+            addr = self.lan_addr or (self.public_addr if self.mode == "lan" else "")
+            lan = None
+        else:
+            addr = self.tunnel_addr or (self.public_addr if self.mode == "tunnel" else "")
+            lan = self.lan_addr or None
+        if not addr:
+            hint = "局域网" if target == "lan" else "远程隧道"
+            raise TicketError("ADDR_UNKNOWN", f"{hint}还没有可用地址：请先在面板里开启连接")
         offer = self.pool.issue(
-            mode=self.mode, addr=self.public_addr, install_id=self.install_id,
-            lan=self.lan_addr or None, host_name=self.host.host_name(),
+            mode=target, addr=addr, install_id=self.install_id,
+            lan=lan, host_name=self.host.host_name(),
         )
         return {
             "code": offer.code,
@@ -209,7 +279,42 @@ class _Handler(BaseHTTPRequestHandler):
         return device
 
     # ---- 路由 ----
+    def _host_ok(self) -> bool:
+        """Host 白名单先于任何路由：未命中直接 403，避免 DNS rebinding。"""
+        if host_is_trusted(self.headers.get("Host") or "", self.state):
+            return True
+        self._error(HTTPStatus.FORBIDDEN, "BRIDGE_HOST_UNTRUSTED",
+                    "Host 不在可信名单中；请通过配对地址访问")
+        return False
+
+    def _access_ok(self) -> bool:
+        """可选 Cloudflare Access 前置校验：只挡远程，不影响 LAN 本机使用。
+
+        默认关闭；配置 HERMES_TUNNEL_REQUIRE_ACCESS=1 后，必须看到 Cloudflare
+        边缘注入的 Access 身份头。LAN 请求没有 CF 边缘头，直接放行——Access
+        是远程域名的额外一层，不能把本机扫码也挡住。
+        """
+        if not os.environ.get(TUNNEL_ACCESS_REQUIRED_ENV):
+            return True
+        if not is_edge_request(self.headers):
+            return True
+        email = (self.headers.get("CF-Access-Authenticated-User-Email") or "").strip().lower()
+        expected = os.environ.get(TUNNEL_ACCESS_EMAIL_ENV, "").strip().lower()
+        if expected and email == expected:
+            return True
+        client_id = (self.headers.get("CF-Access-Client-Id") or "").strip()
+        client_secret = (self.headers.get("CF-Access-Client-Secret") or "").strip()
+        if (client_id and client_secret
+                and client_id == os.environ.get(TUNNEL_ACCESS_CLIENT_ID_ENV, "").strip()
+                and client_secret == os.environ.get(TUNNEL_ACCESS_CLIENT_SECRET_ENV, "").strip()):
+            return True
+        self._error(HTTPStatus.FORBIDDEN, "BRIDGE_ACCESS_DENIED",
+                    "远程访问未通过 Cloudflare Access 认证")
+        return False
+
     def do_GET(self) -> None:  # noqa: N802
+        if not self._host_ok() or not self._access_ok():
+            return
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
 
         if path in ("/health", "/v1/health"):
@@ -238,6 +343,8 @@ class _Handler(BaseHTTPRequestHandler):
         self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知路径 {path}")
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._host_ok() or not self._access_ok():
+            return
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
 
         if path == "/v1/pair":
@@ -282,6 +389,8 @@ class _Handler(BaseHTTPRequestHandler):
         self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知路径 {path}")
 
     def do_DELETE(self) -> None:  # noqa: N802
+        if not self._host_ok() or not self._access_ok():
+            return
         path = self.path.split("?", 1)[0].rstrip("/")
         if path.startswith("/v1/devices/"):
             if self._require_device() is None:

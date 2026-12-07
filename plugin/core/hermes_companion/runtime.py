@@ -144,42 +144,57 @@ class CompanionService:
             mode = "lan"
         return self.start(mode=mode)
 
-    def _ensure_initial_pairing(self) -> None:
+    def _ensure_initial_pairing(self, mode: str | None = None) -> None:
         """点一次连接方式就出码，不用再手点「重新生成」。
 
         `PairingPool.issue()` 每次都会换码，已有有效 offer 时直接复用，否则
-        重复调用 start 会让手机正要输入的旧码静默失效。地址尚未就绪时
-        不阻断启动：面板还有一次显式 `/pairing` 兜底。
+        重复调用 start 会让手机正要输入的旧码静默失效。双码面板按通道独立
+        出码：切到远程不该把局域网那张码换掉。
         """
-        if self.state.pool.current is not None:
+        target = mode or self.state.mode
+        if self.state.pool.current_for(target) is not None:
             return
         try:
-            self.state.issue_pairing()
+            self.state.issue_pairing(target)
         except PairingError as exc:
-            logger.warning("pairing not issued on start: %s", exc.message)
+            logger.warning("pairing not issued on start (%s): %s", target, exc.message)
         except TicketError as exc:
             if exc.code != "ADDR_UNKNOWN":
                 raise  # 地址之外的启动错误不该被出码逻辑吞掉
-            logger.warning("pairing not issued on start: %s", exc.message)
+            logger.warning("pairing not issued on start (%s): %s", target, exc.message)
 
     # ---- 生命周期 ----
     def start(self, *, mode: str = "lan", public_addr: str | None = None,
               port: int | None = None, adopt: bool = False) -> dict[str, Any]:
+        if mode not in ("lan", "tunnel"):
+            mode = "lan"
         if self.server and self.server.running:
-            # 桥已在跑：远程模式只补地址，不重启桥（重启会断掉在线设备）。
+            # 桥已在跑：只补被点开的那条通道，不重启桥（重启会断掉在线设备）。
             # 这里必须用 `tunnel.running`（进程实况）而不是 `tunnel.state.running`：
             # cloudflared 被外部杀掉后记忆态仍是 True，用它判断会当作「隧道没问题」，
             # 于是用户点多少次「远程」都不会重新拉起隧道（域名还在、扫码 530）。
-            if mode == "tunnel" and not self.tunnel.running:
-                if public_addr:
-                    # 外部已就绪的隧道：直接采纳，不起 cloudflared。
+            if mode == "tunnel":
+                # 隧道本来就在跑也要把主模式切回来，否则面板「当前通道」与码不一致。
+                if self.tunnel.running and self.state.tunnel_addr:
                     self.state.mode = "tunnel"
-                    self.state.public_addr = public_addr.rstrip("/")
-                    self.state.pool.clear()
-                    self._ensure_initial_pairing()
+                    self.state.public_addr = self.state.tunnel_addr
+                if not self.tunnel.running and public_addr:
+                    # 外部已就绪的隧道：直接采纳，不起 cloudflared。
+                    url = public_addr.rstrip("/")
+                    changed = self.state.tunnel_addr != url
+                    self.state.tunnel_addr = url
+                    self.state.public_addr = url
+                    self.state.mode = "tunnel"
+                    if changed:
+                        self.state.pool.clear("tunnel")
+                    self._ensure_initial_pairing("tunnel")
                 else:
                     self.tunnel.port = self.state.port or 0
                     self._open_tunnel()
+            elif mode == "lan":
+                self.state.mode = "lan"
+                self.state.public_addr = self.state.lan_addr
+                self._ensure_initial_pairing("lan")
             return self.status()
 
         existing = self._alive_bridge()
@@ -196,6 +211,7 @@ class CompanionService:
         self.state.mode = mode
         self.state.lan_addr = f"http://{lan_ip}:{{port}}"  # 端口绑定后回填
         self.state.public_addr = ""
+        self.state.tunnel_addr = ""
 
         self.server = BridgeServer(self.state, port=port)
         bound = self.server.start()
@@ -205,32 +221,38 @@ class CompanionService:
         self.tunnel.port = bound
         if mode == "tunnel" and public_addr:
             # 外部已就绪的隧道（例如用户自建反代）：直接用，不再起 cloudflared。
-            self.state.public_addr = public_addr.rstrip("/")
+            url = public_addr.rstrip("/")
+            self.state.tunnel_addr = url
+            self.state.public_addr = url
             self.state.mode = "tunnel"
         elif mode == "tunnel":
             self._open_tunnel()
         else:
             self.state.public_addr = self.state.lan_addr
             self.state.mode = "lan"
-        self._ensure_initial_pairing()
+        # 桥一开就有局域网码；远程通了再补远程码。两张码并存、互不覆盖。
+        self._ensure_initial_pairing("lan")
+        if self.state.tunnel_addr:
+            self._ensure_initial_pairing("tunnel")
         return self.status()
 
     def _open_tunnel(self) -> dict[str, Any]:
         """固定地址优先（有开通记录走 named），否则退回 quick。
 
-        地址一旦变化就把旧配对码作废并补一张新的：否则手机扫到的是上一个地址
-        （局域网或旧域名），面板看起来「有码」，实际连不上。
+        远程地址一旦变化，只作废远程那张码；局域网码仍指向同一个桥端口，
+        不能跟着失效，否则「先在家扫码、出门再扫远程」会被迫重来。
         """
         try:
             url = self.tunnel.start()
         except TunnelError as exc:
             raise TicketError(exc.code, exc.message) from exc
-        changed = self.state.public_addr != url or self.state.mode != "tunnel"
+        changed = self.state.tunnel_addr != url
         self.state.mode = "tunnel"
+        self.state.tunnel_addr = url
         self.state.public_addr = url
         if changed:
-            self.state.pool.clear()
-            self._ensure_initial_pairing()
+            self.state.pool.clear("tunnel")
+            self._ensure_initial_pairing("tunnel")
         return self.tunnel.snapshot()
 
     def provision_tunnel(self, port: int | None = None) -> dict[str, Any]:
@@ -253,16 +275,19 @@ class CompanionService:
 
     def stop_tunnel(self) -> None:
         self.tunnel.stop()
+        self.state.tunnel_addr = ""
         if self.state.mode == "tunnel":
             self.state.mode = "lan"
             self.state.public_addr = self.state.lan_addr
-            self.state.pool.clear()
+        self.state.pool.clear("tunnel")
 
     def stop(self) -> None:
         self.tunnel.stop()
         if self.server:
             self.server.stop()
             self.server = None
+        self.state.tunnel_addr = ""
+        self.state.pool.clear()
         self._clear_port_file()
 
     @property
@@ -270,6 +295,21 @@ class CompanionService:
         return bool(self.server and self.server.running)
 
     # ---- 状态与操作 ----
+    def _offer_view(self, offer: Any | None) -> dict[str, Any] | None:
+        if offer is None:
+            return None
+        payload = offer.payload()
+        return {
+            "code": offer.code,
+            "expires_in": offer.remaining,
+            "payload": payload,
+            "mode": offer.mode,
+            "addr": offer.addr,
+            # 供桌面面板直接 <img src>：手机扫一下就完成配对，不用手抄 6 位码。
+            # 载荷超长（例如超长隧道域名）时降级为 None，面板仍显示码与链接。
+            "qr": self._pairing_qr(payload),
+        }
+
     def status(self) -> dict[str, Any]:
         base = self.state.health()
         base.update({
@@ -281,29 +321,24 @@ class CompanionService:
             "device_limit": self.registry.limit,
             "tunnel": self.tunnel.snapshot(),
         })
-        offer = self.state.pool.current
-        # 面板每 3 秒取一次 status：码被扫掉或临期时自动补一张新的，
-        # 用户看到的二维码不会停留在已经失效的旧码上。显式取消与锁定码不补。
-        if self.running and self.state.pool.needs_refresh:
-            try:
-                self.state.issue_pairing()
-            except (PairingError, TicketError) as exc:
-                logger.warning("pairing auto-refresh skipped: %s", getattr(exc, "message", exc))
-            offer = self.state.pool.current
-        if offer:
-            payload = offer.payload()
-            base["pairing"] = {
-                "code": offer.code,
-                "expires_in": offer.remaining,
-                "payload": payload,
-                "mode": offer.mode,
-                "addr": offer.addr,
-                # 供桌面面板直接 <img src>：手机扫一下就完成配对，不用手抄 6 位码。
-                # 载荷超长（例如超长隧道域名）时降级为 None，面板仍显示码与链接。
-                "qr": self._pairing_qr(payload),
-            }
-        else:
-            base["pairing"] = None
+        # 面板每 3 秒取一次 status：任一条通道的码被扫掉或临期时各自补一张，
+        # 用户看到的两张二维码都不会停留在已经失效的旧码上。
+        # 显式取消与锁定码不补；地址不可用时也不该凭空造出一张码。
+        for target in ("lan", "tunnel"):
+            if self.running and self.state.pool.needs_refresh_for(target):
+                try:
+                    self.state.issue_pairing(target)
+                except (PairingError, TicketError) as exc:
+                    logger.warning("pairing auto-refresh skipped (%s): %s",
+                                   target, getattr(exc, "message", exc))
+        pairings = {
+            target: self._offer_view(self.state.pool.current_for(target))
+            for target in ("lan", "tunnel")
+        }
+        base["pairings"] = pairings
+        # `pairing` 保留为旧客户端视角：当前主通道优先，其次任一条可用码。
+        base["pairing"] = (pairings.get(self.state.mode)
+                           or pairings["lan"] or pairings["tunnel"])
         return base
 
     @staticmethod
@@ -317,12 +352,12 @@ class CompanionService:
     def issue_pairing(self, *, mode: str | None = None) -> dict[str, Any]:
         if not self.running:
             raise TicketError("BRIDGE_STOPPED", "桥尚未启动")
-        if mode and mode != self.state.mode:
-            self.state.mode = mode
-        return self.state.issue_pairing()
+        target = mode or self.state.mode
+        # 显式为另一条通道出码不该改写「当前主通道」；缺省调用仍沿用主通道。
+        return self.state.issue_pairing(target)
 
-    def cancel_pairing(self) -> None:
-        self.state.pool.clear()
+    def cancel_pairing(self, mode: str | None = None) -> None:
+        self.state.pool.clear(mode)
 
     def devices(self) -> list[dict[str, Any]]:
         return [d.to_public() for d in self.registry.list()]

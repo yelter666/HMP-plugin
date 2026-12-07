@@ -146,5 +146,24 @@ class SingleBridgeTest(unittest.TestCase):
         self.assertEqual(out["hostname"], "hermes-deadbeef00.aimobile.top")
 
 
+    def test_status_exposes_both_pairings(self):
+        """双码面板的数据契约：status.pairings 必须按通道各给一张。"""
+        service = CompanionService(_Host(self.home), hermes_home=self.home)
+        try:
+            first = service.start(mode="lan", port=0)
+            lan = first["pairings"]["lan"]
+            self.assertIsNone(first["pairings"]["tunnel"])
+
+            status = service.start(mode="tunnel", public_addr="https://tunnel.example")
+            self.assertEqual(status["pairings"]["lan"]["code"], lan["code"])
+            self.assertEqual(status["pairings"]["tunnel"]["addr"], "https://tunnel.example")
+            self.assertEqual(status["pairing"]["mode"], "tunnel")
+            # 远程码带 LAN 兜底；局域网码不带自己当兜底。
+            self.assertIn("lan=", status["pairings"]["tunnel"]["payload"])
+            self.assertNotIn("lan=", lan["payload"])
+        finally:
+            service.stop()
+
+
 if __name__ == "__main__":
     unittest.main()
