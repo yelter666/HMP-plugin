@@ -131,10 +131,25 @@ class CloudflaredTunnel:
             )
         return binary
 
+    def _alive(self) -> bool:
+        """cloudflared 子进程是否还活着。
+
+        `state.running` 只是**记录**，不能当事实用：进程被外部杀掉（宿主重启、
+        系统回收、手动 kill）之后它仍然是 True，于是 start() 直接短路返回旧地址，
+        面板也照旧显示「远程已就绪」。用户看到的就是「域名还在、扫码 530」，
+        而且点多少次「远程」都不会真的把隧道重新拉起来。
+        """
+        return self._proc is not None and self._proc.poll() is None
+
+    def _mark_dead(self) -> None:
+        if self.state.running and not self._alive():
+            self.state = TunnelState(error="cloudflared 已退出，隧道断开")
+
     # ---- quick ----
     def start(self) -> str:
         with self._lock:
-            if self.state.running and self.state.url:
+            self._mark_dead()
+            if self.state.running and self.state.url and self._alive():
                 return self.state.url
             binary = self._require_binary()
             proc = subprocess.Popen(
@@ -181,6 +196,15 @@ class CloudflaredTunnel:
     def url(self) -> str:
         return self.state.url
 
+    @property
+    def running(self) -> bool:
+        """对外唯一的「隧道是否可用」判据：记忆态 + 子进程实况。
+
+        调用方（`CompanionService.start`、面板、诊断）一律用它，不要直接读
+        `state.running` —— 那个字段在子进程被杀后仍然为 True。
+        """
+        return self.state.running and self._alive()
+
 
 class TunnelManager(CloudflaredTunnel):
     """在 quick 之上加「固定地址」：开通、按记录起命名隧道、端口漂移时重写 ingress。"""
@@ -221,7 +245,8 @@ class TunnelManager(CloudflaredTunnel):
         if record is None:
             raise TunnelError("TUNNEL_NOT_PROVISIONED", "尚未分配固定地址，请先开通")
         with self._lock:
-            if self.state.running and self.state.url:
+            self._mark_dead()
+            if self.state.running and self.state.url and self._alive():
                 return self.state.url
             if record.port != self.port:
                 # 端口顺延：不重建隧道、不换 token，只重写 ingress 再起。
@@ -264,13 +289,16 @@ class TunnelManager(CloudflaredTunnel):
         """面板/诊断视图：只有地址与状态，**没有 token**。"""
         rec = self.record
         secrets_map = load_secrets(self.state_dir)
+        alive = self.state.running and self._alive()
         return {
-            "running": self.state.running,
+            "running": alive,
             "kind": self.state.kind or ("named" if rec else ""),
             "url": self.state.url or (rec.url if rec else ""),
             "hostname": rec.hostname if rec else "",
             "provider": rec.provider if rec else "",
-            "error": self.state.error,
+            # 进程死了但记录还在时，error 要能被面板读到，否则只会显示「已就绪」。
+            "error": self.state.error if alive or not self.state.running
+                     else "cloudflared 已退出，隧道断开",
             "log_tail": list(self.state.log_tail)[-8:],
             "binary": self.binary() or "",
             "can_provision": bool(secrets_map.get("HERMES_ENROLL_TOKEN")

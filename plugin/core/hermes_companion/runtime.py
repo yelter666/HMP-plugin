@@ -124,7 +124,10 @@ class CompanionService:
               port: int | None = None, adopt: bool = False) -> dict[str, Any]:
         if self.server and self.server.running:
             # 桥已在跑：远程模式只补地址，不重启桥（重启会断掉在线设备）。
-            if mode == "tunnel" and not self.tunnel.state.running:
+            # 这里必须用 `tunnel.running`（进程实况）而不是 `tunnel.state.running`：
+            # cloudflared 被外部杀掉后记忆态仍是 True，用它判断会当作「隧道没问题」，
+            # 于是用户点多少次「远程」都不会重新拉起隧道（域名还在、扫码 530）。
+            if mode == "tunnel" and not self.tunnel.running:
                 if public_addr:
                     # 外部已就绪的隧道：直接采纳，不起 cloudflared。
                     self.state.mode = "tunnel"

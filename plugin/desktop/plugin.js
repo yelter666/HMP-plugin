@@ -209,6 +209,12 @@ function CompanionPane() {
   const running = Boolean(status && status.running)
   const pairing = status && status.pairing
   const mode = (status && status.mode) || 'lan'
+  const tunnel = (status && status.tunnel) || null
+  // 隧道是否真的可用：桥在跑 ≠ 隧道在跑。cloudflared 被外部杀掉后，
+  // 以前这里只看桥状态，于是面板显示地址、用户扫码却拿到 HTTP 530。
+  const tunnelUp = Boolean(tunnel && tunnel.running)
+  const remoteAddr =
+    status && status.public_addr && mode === 'tunnel' ? status.public_addr : ''
   const onlineCount = Array.isArray(live) ? live.length : 0
   const pairedCount = Array.isArray(paired) ? paired.length : 0
 
@@ -322,14 +328,43 @@ function CompanionPane() {
           jsx(Card, {
             active: mode === 'tunnel',
             title: t('tunnel'),
-            subtitle:
-              running && status.public_addr && mode === 'tunnel'
-                ? status.public_addr
-                : t('tunnelHint'),
+            // 隧道断了就明说：只显示地址会让人以为一切正常，然后扫码拿到 530。
+            subtitle: remoteAddr
+              ? (tunnelUp ? remoteAddr : `${remoteAddr} · ${t('tunnelDown')}`)
+              : t('tunnelHint'),
             onClick: () => start('tunnel')
           })
         ]
       }),
+
+      // 隧道断了：给一条明确提示 + 一键重连。
+      // 只显示地址等于骗人——扫码会直接拿到 Cloudflare 530 / 1033。
+      remoteAddr && !tunnelUp
+        ? jsxs('div', {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+              border: '1px solid var(--ui-warning, #d99a2b)',
+              borderRadius: 4,
+              padding: '6px 10px',
+              fontSize: '0.6875rem',
+              color: 'var(--ui-warning, #d99a2b)'
+            },
+            children: [
+              jsx('span', {
+                children: (tunnel && tunnel.error) || t('tunnelDownHint')
+              }),
+              jsx('button', {
+                type: 'button',
+                style: { flex: '0 0 auto', textDecoration: 'underline' },
+                onClick: () => start('tunnel'),
+                children: t('tunnelRetry')
+              })
+            ]
+          })
+        : null,
 
       // 固定地址：只在已分配时出现，避免给没配开通凭据的用户一个死入口。
       status && status.tunnel && status.tunnel.hostname
@@ -666,6 +701,9 @@ export default {
         lanHint: '同一 Wi-Fi，手机直连',
         tunnel: '远程',
         tunnelHint: '外网访问，需要隧道',
+        tunnelDown: '隧道未连接',
+        tunnelDownHint: 'cloudflared 未在运行，扫码会失败',
+        tunnelRetry: '重新连接',
         fixedAddr: '固定地址',
         copyAddr: '复制地址',
         pairCode: '配对码',
@@ -708,6 +746,9 @@ export default {
         lanHint: 'Same Wi-Fi, direct',
         tunnel: 'Remote',
         tunnelHint: 'WAN, needs a tunnel',
+        tunnelDown: 'tunnel down',
+        tunnelDownHint: 'cloudflared is not running — scanning will fail',
+        tunnelRetry: 'Reconnect',
         fixedAddr: 'Fixed address',
         copyAddr: 'Copy address',
         pairCode: 'Pairing code',
