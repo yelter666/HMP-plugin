@@ -207,7 +207,13 @@ export function createEnrollHandler(env, { fetchImpl = globalThis.fetch } = {}) 
         `/accounts/${tunnel.accountId}/cfd_tunnel/${tunnel.id}/configurations`, {
           config: {
             ingress: [
-              { hostname, service: `http://127.0.0.1:${port}` },
+              {
+                hostname,
+                service: `http://127.0.0.1:${port}`,
+                // WS 升级时 Host 必须是绑定域名；否则宿主按 host_mismatch 拒绝。
+                // 也保证桥侧 Host 白名单看到的是隧道域名，而不是 127.0.0.1。
+                originRequest: { httpHostHeader: hostname },
+              },
               // Cloudflare 硬要求：末条必须是无 hostname 的兜底规则
               { service: 'http_status:404' },
             ],

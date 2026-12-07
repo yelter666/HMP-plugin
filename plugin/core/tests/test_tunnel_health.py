@@ -28,6 +28,12 @@ class _FakeProc:
     def poll(self):
         return None if self.alive else 1
 
+    def terminate(self):
+        self.alive = False
+
+    def wait(self, timeout=None):
+        return 0
+
 
 def _tunnel(alive: bool, tmp_path=None) -> TunnelManager:
     instance = TunnelManager(port=3181, state_dir=Path(tmp_path or "/tmp"))
@@ -74,6 +80,36 @@ def test_start_short_circuits_while_the_process_is_alive(monkeypatch):
 
     monkeypatch.setattr(CloudflaredTunnel, "_require_binary", fake_require_binary)
     assert instance.start() == "https://hermes-x.aimobile.top"
+
+
+def test_watchdog_once_restarts_a_dead_process(monkeypatch, tmp_path):
+    """cloudflared 被外部杀掉后，watchdog 要按退避重拉，而不是只会报错。"""
+    instance = _tunnel(alive=False, tmp_path=tmp_path)
+    instance._restart_backoff = 0
+    instance._last_restart = 0
+    spawned: list[str] = []
+
+    def fake_launch():
+        spawned.append("spawn")
+        instance._proc = _FakeProc(True)
+        instance.state = TunnelState(running=True, url="https://hermes-x.aimobile.top",
+                                     kind="named")
+
+    # 测试桩两条路径都挡住，绝不真的拉起 cloudflared。
+    monkeypatch.setattr(instance, "_launch_named", fake_launch)
+    monkeypatch.setattr(instance, "_launch_quick", fake_launch)
+    assert instance._watchdog_once() is True
+    assert spawned == ["spawn"]
+    assert instance.running is True
+    assert instance._restart_backoff == 2.0
+
+
+def test_stop_disables_watchdog(tmp_path):
+    instance = _tunnel(alive=True, tmp_path=tmp_path)
+    instance._watch_active = True
+    instance.stop()
+    assert instance._watch_active is False
+    assert instance.running is False
 
 
 def test_mark_dead_clears_the_stale_state():

@@ -352,9 +352,13 @@ class CloudflareProvisioner:
             raise ProvisionError("TOKEN_EMPTY", "Cloudflare 返回的隧道 token 为空")
 
         # ingress 每次重写：端口顺延必须跟着走；末条兜底是 CF 的硬要求。
+        # httpHostHeader 固定为对外域名：WebSocket 升级时 Origin/Host 必须与
+        # 绑定域名一致，否则 Cloudflare 会按 host_mismatch 拒绝；同时桥侧 Host
+        # 白名单才能真正按隧道域名校验，而不是看到 127.0.0.1。
         self._cf("PUT", f"/accounts/{self._account()}/cfd_tunnel/{tunnel_id}/configurations",
                  {"config": {"ingress": [
-                     {"hostname": hostname, "service": f"http://127.0.0.1:{int(port)}"},
+                     {"hostname": hostname, "service": f"http://127.0.0.1:{int(port)}",
+                      "originRequest": {"httpHostHeader": hostname}},
                      {"service": "http_status:404"},
                  ]}})
 

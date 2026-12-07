@@ -149,6 +149,8 @@ class CloudflareTest(unittest.TestCase):
         self.assertIn("PUT", [m for m, u, _ in http.calls if "dns_records" in u])
         ingress = next(b for m, u, b in http.calls if "configurations" in u)
         self.assertEqual(ingress["config"]["ingress"][0]["service"], "http://127.0.0.1:3182")
+        self.assertEqual(ingress["config"]["ingress"][0]["originRequest"]["httpHostHeader"],
+                         "hermes-8f3a91c2d4.aimobile.top")
         self.assertEqual(ingress["config"]["ingress"][-1]["service"], "http_status:404")
 
     def test_rejects_local_managed_tunnel(self):

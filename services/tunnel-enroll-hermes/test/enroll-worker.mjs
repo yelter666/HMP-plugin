@@ -130,7 +130,8 @@ async function post(handler, body, token = 'tok-good') {
   check('ingress 指向 127.0.0.1:port 且末条兜底',
     ingress?.body?.config?.ingress?.[0]?.service === 'http://127.0.0.1:3181'
     && ingress?.body?.config?.ingress?.at(-1)?.service === 'http_status:404'
-    && ingress?.body?.config?.ingress?.[0]?.hostname === 'hermes-8f3a91c2d4.aimobile.top');
+    && ingress?.body?.config?.ingress?.[0]?.hostname === 'hermes-8f3a91c2d4.aimobile.top'
+    && ingress?.body?.config?.ingress?.[0]?.originRequest?.httpHostHeader === 'hermes-8f3a91c2d4.aimobile.top');
   const dns = cf.calls.find((c) => c.method === 'POST' && c.path.includes('/dns_records'));
   check('DNS CNAME 指向本隧道且 proxied',
     dns?.body?.type === 'CNAME' && dns?.body?.name === 'hermes-8f3a91c2d4.aimobile.top'

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import glob
+import logging
 import os
 import re
 import shutil
@@ -23,7 +24,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .constants import TUNNEL_PROVIDER, TUNNEL_START_TIMEOUT
+from .constants import (
+    TUNNEL_PROVIDER,
+    TUNNEL_RESTART_BACKOFF_BASE,
+    TUNNEL_RESTART_BACKOFF_MAX,
+    TUNNEL_START_TIMEOUT,
+    TUNNEL_WATCHDOG_INTERVAL,
+)
 from .provision import (
     ProvisionError,
     TunnelRecord,
@@ -39,6 +46,7 @@ from .provision import (
 _URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 _REGISTERED = "Registered tunnel connection"
 _LOG_TAIL = 40
+logger = logging.getLogger(__name__)
 
 # 显式覆盖优先（与 DSH 的 DSH_CF_BIN 同思路），其次 PATH，最后几个「别的工具
 # 已经装好了、只是没进 PATH」的私有缓存目录。GUI 应用启动的进程继承不到用户
@@ -147,6 +155,9 @@ class CloudflaredTunnel:
 
     # ---- quick ----
     def start(self) -> str:
+        return self._launch_quick()
+
+    def _launch_quick(self) -> str:
         with self._lock:
             self._mark_dead()
             if self.state.running and self.state.url and self._alive():
@@ -171,14 +182,19 @@ class CloudflaredTunnel:
                     url = match.group(0)
                     break
             if not url:
-                self.stop()
+                self._terminate_proc()
                 raise TunnelError("TUNNEL_START_FAILED",
                                   "cloudflared 未在超时内给出地址，请检查网络或改用局域网")
             self.state = TunnelState(running=True, url=url, kind="quick",
                                      started_at=time.time(), log_tail=tail)
             return url
 
-    def stop(self) -> None:
+    def _terminate_proc(self) -> None:
+        """只收进程，不动 watchdog 开关。
+
+        启动失败与 watchdog 重试都会走这里；若调用 self.stop() 会在重试路径上
+        把 watchdog 自己关掉，那就永远没有第二次机会了。
+        """
         with self._lock:
             proc, self._proc = self._proc, None
             if proc is not None:
@@ -191,6 +207,9 @@ class CloudflaredTunnel:
                     except OSError:
                         pass
             self.state = TunnelState()
+
+    def stop(self) -> None:
+        self._terminate_proc()
 
     @property
     def url(self) -> str:
@@ -214,6 +233,13 @@ class TunnelManager(CloudflaredTunnel):
         self.state_dir = Path(state_dir)
         self.record_path = self.state_dir / "tunnel-named.json"
         self.record: TunnelRecord | None = load_record(self.record_path)
+        # watchdog 只在显式 start 成功后开启，stop 时关掉；进程被外部杀掉后
+        # 自动重拉，退避 2s→4s→…→30s，避免出口被封时疯狂刷日志。
+        self._watch_active = False
+        self._watch_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+        self._restart_backoff = TUNNEL_RESTART_BACKOFF_BASE
+        self._last_restart = 0.0
 
     # ---- 开通 ----
     def provision(self, port: int, *, http=None) -> dict[str, Any]:
@@ -238,9 +264,16 @@ class TunnelManager(CloudflaredTunnel):
 
     # ---- 生命周期 ----
     def start(self) -> str:
-        return self.start_named() if self.record else super().start()
+        url = self._launch_named() if self.record else self._launch_quick()
+        self._ensure_watchdog()
+        return url
 
     def start_named(self) -> str:
+        url = self._launch_named()
+        self._ensure_watchdog()
+        return url
+
+    def _launch_named(self) -> str:
         record = self.record
         if record is None:
             raise TunnelError("TUNNEL_NOT_PROVISIONED", "尚未分配固定地址，请先开通")
@@ -275,7 +308,7 @@ class TunnelManager(CloudflaredTunnel):
                     ready = True
                     break
             if not ready:
-                self.stop()
+                self._terminate_proc()
                 hint = tail[-1] if tail else "无输出"
                 raise TunnelError(
                     "TUNNEL_START_FAILED",
@@ -284,6 +317,52 @@ class TunnelManager(CloudflaredTunnel):
             self.state = TunnelState(running=True, url=record.url, kind="named",
                                      started_at=time.time(), log_tail=tail)
             return record.url
+
+    # ---- 断线自愈 ----
+    def stop(self) -> None:
+        self._watch_active = False
+        self._watch_stop.set()
+        self._terminate_proc()
+
+    def _ensure_watchdog(self) -> None:
+        self._watch_active = True
+        self._watch_stop = threading.Event()
+        if self._watchdog_thread and self._watchdog_thread.is_alive():
+            return
+        self._watchdog_thread = threading.Thread(
+            target=self._watchdog, name="hermes-tunnel-watchdog", daemon=True)
+        self._watchdog_thread.start()
+
+    def _watchdog(self) -> None:
+        while not self._watch_stop.wait(TUNNEL_WATCHDOG_INTERVAL):
+            if not self._watch_active:
+                return
+            try:
+                self._watchdog_once()
+            except Exception:  # noqa: BLE001 - watchdog 自己不能把宿主拖死
+                logger.warning("tunnel watchdog tick failed", exc_info=True)
+
+    def _watchdog_once(self) -> bool:
+        """检查一次子进程；死了就按退避重拉。返回是否真的重启过。"""
+        if self._alive():
+            self._restart_backoff = TUNNEL_RESTART_BACKOFF_BASE
+            return False
+        now = time.time()
+        if now - self._last_restart < self._restart_backoff:
+            return False
+        self._last_restart = now
+        try:
+            if self.record:
+                self._launch_named()
+            else:
+                self._launch_quick()
+        except TunnelError as exc:
+            self._restart_backoff = min(self._restart_backoff * 2,
+                                        TUNNEL_RESTART_BACKOFF_MAX)
+            logger.warning("tunnel restart failed: %s", exc.message)
+            return False
+        self._restart_backoff = TUNNEL_RESTART_BACKOFF_BASE
+        return True
 
     def snapshot(self) -> dict[str, Any]:
         """面板/诊断视图：只有地址与状态，**没有 token**。"""
