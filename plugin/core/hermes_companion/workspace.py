@@ -55,6 +55,8 @@ _SKIP_DIRS = frozenset({
 MAX_DEPTH = 3
 MAX_SCANNED = 4000
 MAX_ARTIFACTS = 60
+# 精确模式下最多核对多少个候选路径：转录里的写文件调用可能很多，别让帧无限大。
+MAX_PATH_CANDIDATES = 200
 
 # 单个文件读取上限。手机端是「看一眼」，不是下载——超过就走系统分享，别再往 WS 里塞。
 MAX_TEXT_BYTES = 1_500_000
@@ -181,12 +183,23 @@ def _resolve_cwd(raw: Any) -> Path:
 
 
 def list_artifacts(params: dict[str, Any] | None = None) -> dict[str, Any]:
-    """列出 `cwd` 下最近写出的产物（按 mtime 倒序）。
+    """列出产物（按 mtime 倒序）。两种模式：
 
-    `since`（Unix 秒）只保留更晚写出的文件——手机端据会话开始时间过滤，
-    避免把一个老工作区里堆积几年的历史文件当成「这次的产物」。
+    - `paths: [...]`：**精确模式**（手机端首选）。只核对会话转录里记录的写入路径，
+      不遍历目录、因此不会把同一目录下别的会话的文件算进来，也不花那次全盘 stat。
+    - `cwd` + 可选 `since`：**扫描模式**（老客户端 / 无转录可用时）。`since`（Unix 秒）
+      只保留更晚写出的文件，避免把工作区里积年的老文件当成「这次的产物」。
     """
     params = params or {}
+    limit = params.get("limit")
+    cap = MAX_ARTIFACTS
+    if isinstance(limit, int) and limit > 0:
+        cap = min(limit, MAX_ARTIFACTS)
+
+    wanted = params.get("paths")
+    if isinstance(wanted, list):
+        return _artifacts_from_paths(wanted, cap)
+
     root = _resolve_cwd(params.get("cwd"))
     if not root.is_dir():
         raise WorkspaceError("PATH_NOT_DIRECTORY", "工作目录不存在或是文件")
@@ -196,11 +209,6 @@ def list_artifacts(params: dict[str, Any] | None = None) -> dict[str, Any]:
     if isinstance(raw_since, (int, float)) and raw_since > 0:
         # 有些实现给毫秒；> 1e12 视为毫秒。
         since = float(raw_since) / 1000 if float(raw_since) > 1e12 else float(raw_since)
-
-    limit = params.get("limit")
-    cap = MAX_ARTIFACTS
-    if isinstance(limit, int) and limit > 0:
-        cap = min(limit, MAX_ARTIFACTS)
 
     found: list[dict[str, Any]] = []
     scanned = 0
@@ -241,6 +249,53 @@ def list_artifacts(params: dict[str, Any] | None = None) -> dict[str, Any]:
         "entries": entries,
         "count": len(found),
         "truncated": truncated or len(found) > len(entries),
+    }
+
+
+def _artifacts_from_paths(paths: list[Any], cap: int) -> dict[str, Any]:
+    """只核对客户端给出的候选路径（来自会话转录里的写文件调用），不扫目录。
+
+    为什么需要这条路径：按 `cwd` + mtime 猜产物，只要两个会话共用同一个目录
+    （尤其是 home），就会把彼此的文件算成自己的——这就是「产物互相污染」。
+    转录里既然记了真实写入路径，就按它来：既准确，也不用把 home 走一遍
+    （最多 4000 次 stat，手机端每次开会话都要等）。
+
+    非法候选一律**跳过**而不是整单失败：候选是从工具参数与输出里刮出来的，
+    混进一两个不可读路径很正常，不该让整个产物列表消失。
+    """
+    rows: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    skipped = 0
+    for raw in paths[:MAX_PATH_CANDIDATES]:
+        text = raw.strip() if isinstance(raw, str) else ""
+        if not text:
+            skipped += 1
+            continue
+        try:
+            target = _resolve(text)
+        except WorkspaceError:
+            skipped += 1
+            continue
+        if target in seen:
+            continue
+        seen.add(target)
+        if target.name.startswith(".") or _ext_of(target) not in ARTIFACT_EXTS:
+            skipped += 1
+            continue
+        row = _file_row(target) if target.is_file() else None
+        if row is None:
+            skipped += 1
+            continue
+        rows.append(row)
+    rows.sort(key=lambda item: item["mtime"], reverse=True)
+    entries = rows[:cap]
+    return {
+        "cwd": "",
+        "entries": entries,
+        "count": len(rows),
+        "truncated": len(rows) > len(entries),
+        "skipped": skipped,
+        "mode": "paths",
     }
 
 

@@ -176,3 +176,67 @@ def test_error_frame_carries_the_method_name():
     assert frame["id"] == 7
     assert frame["error"]["data"]["method"] == "workspace.read"
     assert frame["error"]["data"]["code"] == "X"
+
+
+# ---- 精确模式：产物按会话转录里记录的写入路径归属 ----
+# 背景：按 cwd + mtime 扫描时，只要两个会话共用同一个目录（尤其 home），
+# 就会把彼此的文件算成自己的 —— 手机上一度出现「所有会话的产物堆进同一个会话」。
+
+def test_paths_mode_returns_only_the_given_files(home):
+    reports = home / "a-share-reviews"
+    reports.mkdir()
+    (reports / "2026-12-04.md").write_text("# 复盘", encoding="utf-8")
+    (reports / "chart.pdf").write_bytes(b"%PDF-1.4")
+    # 同目录下别的会话留下的文件：没有被点名，就不该出现
+    (reports / "other-session.md").write_text("x", encoding="utf-8")
+
+    result = workspace.list_artifacts({"paths": [
+        str(reports / "2026-12-04.md"),
+        str(reports / "chart.pdf"),
+    ]})
+
+    assert result["mode"] == "paths"
+    assert sorted(item["name"] for item in result["entries"]) == ["2026-12-04.md", "chart.pdf"]
+    assert result["count"] == 2
+
+
+def test_paths_mode_skips_bad_candidates_without_failing(home, tmp_path_factory):
+    good = home / "report.md"
+    good.write_text("# ok", encoding="utf-8")
+    outside = tmp_path_factory.mktemp("outside") / "secret.md"
+    outside.write_text("x", encoding="utf-8")
+    (home / "folder.md").mkdir()
+
+    result = workspace.list_artifacts({"paths": [
+        str(good),
+        str(outside),          # 出 home
+        "relative/path.md",    # 非绝对
+        str(home / "missing.md"),
+        str(home / ".hidden.md"),
+        str(home / "folder.md"),
+        str(home / "archive.zip"),  # 扩展名不在白名单
+        "",
+    ]})
+
+    assert [item["name"] for item in result["entries"]] == ["report.md"]
+    assert result["skipped"] == 7
+
+
+def test_paths_mode_dedupes_and_honours_limit(home):
+    files = []
+    for index in range(5):
+        path = home / f"f{index}.md"
+        path.write_text("x", encoding="utf-8")
+        files.append(str(path))
+
+    result = workspace.list_artifacts({"paths": files + files, "limit": 3})
+    assert len(result["entries"]) == 3
+    assert result["truncated"] is True
+
+
+def test_paths_mode_empty_list_returns_nothing_not_scan(home):
+    (home / "unrelated.md").write_text("x", encoding="utf-8")
+
+    result = workspace.list_artifacts({"paths": []})
+    assert result["entries"] == []
+    assert result["count"] == 0
