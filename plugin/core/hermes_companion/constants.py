@@ -47,6 +47,13 @@ WS_CLOSE_CLIENT_TIMEOUT = 4501     # 手机心跳超时 → 可重连
 TUNNEL_PROVIDER = "cloudflared"
 TUNNEL_START_TIMEOUT = 25
 
+# ---- 自动接回 ----
+# 网关重启会带走跑在它进程里的桥，桌面插件在加载时按需把它接回来。
+# 设成任意非空值即可关掉（排查启动问题时用，不想让进程悄悄绑端口）。
+AUTO_RESUME_ENV = "HERMES_COMPANION_NO_AUTOSTART"
+AUTO_RESUME_DELAY = 2.5       # 导入发生在网关启动过程中，等它就绪再出票
+AUTO_RESUME_ATTEMPTS = 4
+
 # ---- 路径 ----
 STATE_DIRNAME = "companion"
 

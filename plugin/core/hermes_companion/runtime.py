@@ -12,7 +12,7 @@ from typing import Any
 
 from . import __version__
 from .bridge import BridgeServer, BridgeState
-from .constants import BRIDGE_PORT_BASE, devices_path, state_dir
+from .constants import AUTO_RESUME_ENV, BRIDGE_PORT_BASE, devices_path, state_dir
 from .devices import DeviceRegistry
 from .hosts.base import HostAdapter
 from .pairing import PairingError
@@ -100,6 +100,49 @@ class CompanionService:
                 self._port_file.unlink()
         except OSError:
             pass
+
+    def last_run(self) -> dict[str, Any] | None:
+        """上一次桥的登记原样返回，**不判断存活**。
+
+        作用是把「跑过」和「还活着」分开：`_alive_bridge()` 会因为进程死掉回
+        None，而自动接回恰恰需要那条已经死掉的登记当证据。
+        """
+        import json
+
+        try:
+            return json.loads(self._port_file.read_text())
+        except (OSError, ValueError):
+            return None
+
+    def auto_resume(self) -> dict[str, Any] | None:
+        """桌面端/网关重启后，把上次的桥自己接回来。
+
+        为什么需要：桥跑在网关进程里，网关一重启线程就没了，而面板只在用户点
+        「局域网 / 远程」时才调 `start()` —— 于是重启桌面端之后，手机侧看到的
+        永远是隧道 530，直到有人回到电脑前点一下。这正是「重启后扫码仍 530」
+        反复出现的原因。
+
+        判据只用一条：`bridge.json` 还在。`stop()`（用户点停止）会删掉这个文件，
+        所以「文件还在但 pid 已死」只可能是被进程重启带走的，不是用户主动停的。
+        再叠三条护栏：环境变量可关、已有活桥不动、没配对过设备不白起隧道。
+        """
+        import os
+
+        if os.environ.get(AUTO_RESUME_ENV):
+            return None
+        if self.server and self.server.running:
+            return None  # 同一进程内已经在跑
+        info = self.last_run()
+        if not info:
+            return None  # 从没起过，或被用户显式停过
+        if self._alive_bridge():
+            return None  # 别的宿主还活着：交给它，别抢端口
+        if self.registry.count() <= 0:
+            return None  # 一台设备都没配过，起隧道纯属浪费
+        mode = str(info.get("mode") or "lan")
+        if mode not in ("lan", "tunnel"):
+            mode = "lan"
+        return self.start(mode=mode)
 
     def _ensure_initial_pairing(self) -> None:
         """点一次连接方式就出码，不用再手点「重新生成」。

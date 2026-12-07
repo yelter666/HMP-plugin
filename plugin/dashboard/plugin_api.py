@@ -11,11 +11,15 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import sys
+import threading
 from pathlib import Path
 
 from fastapi import APIRouter
+
+logger = logging.getLogger(__name__)
 
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 
@@ -56,6 +60,59 @@ def service() -> CompanionService:
 
 
 router: APIRouter = build_router(service())
+
+
+def _auto_resume_enabled() -> bool:
+    """只有真正在跑网关的进程才接回桥。
+
+    `hermes plugins validate` 这类路由巡检也会 import 本文件，那种进程不该悄悄
+    绑端口、更不该拉起 cloudflared。网关自己起的子命令都带 `gateway`
+    （`hermes gateway run`），巡检命令不带。
+    """
+    from hermes_companion.constants import AUTO_RESUME_ENV
+
+    if os.environ.get(AUTO_RESUME_ENV):
+        return False
+    return "gateway" in sys.argv
+
+
+def _schedule_auto_resume() -> None:
+    """网关/桌面端重启后把上次的桥接回来（后台线程，失败只记日志）。
+
+    桥是跑在本进程里的线程，网关一重启它就没了；面板却只在用户点「局域网 /
+    远程」时才调 `start()`。缺了这段，重启桌面端之后手机侧永远是隧道 530，
+    直到有人回到电脑前手点一次 —— 这正是「重启后扫码仍 530」反复出现的根因。
+    """
+    if not _auto_resume_enabled():
+        return
+
+    def _run() -> None:
+        import time
+
+        from hermes_companion.constants import AUTO_RESUME_ATTEMPTS, AUTO_RESUME_DELAY
+
+        # import 发生在网关启动过程中：端点票据可能还没写好，给它就绪的时间。
+        time.sleep(AUTO_RESUME_DELAY)
+        for attempt in range(1, AUTO_RESUME_ATTEMPTS + 1):
+            try:
+                status = service().auto_resume()
+            except Exception:  # noqa: BLE001 - 启动期任何失败都不该拖垮网关
+                if attempt >= AUTO_RESUME_ATTEMPTS:
+                    logger.warning("bridge auto-resume gave up after %s attempts",
+                                   attempt, exc_info=True)
+                    return
+                time.sleep(AUTO_RESUME_DELAY)
+                continue
+            if status is not None:
+                logger.info("bridge auto-resumed on port %s (mode=%s, devices=%s)",
+                            status.get("bridge_port"), status.get("tunnel", {}).get("mode"),
+                            status.get("device_limit"))
+            return
+
+    threading.Thread(target=_run, name="companion-auto-resume", daemon=True).start()
+
+
+_schedule_auto_resume()
 
 
 @router.get("/health")
