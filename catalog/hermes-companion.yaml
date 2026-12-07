@@ -14,7 +14,7 @@ tier: community
 category: desktop
 requires_hermes: ">=0.23"
 title: "Hermes移动伴侣"
-version: "0.1.7"
+version: "0.1.8"
 readme: true
 platforms: [macos, linux, windows]
 image: ""

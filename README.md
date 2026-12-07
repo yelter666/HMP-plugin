@@ -29,7 +29,7 @@ iPhone / iPad ──dt_ 设备令牌（LAN / 隧道）──► 桥（0.0.0.0:31
 | 目录 | 内容 |
 |---|---|
 | `plugin/core/hermes_companion/` | 宿主无关核心：配对 / 设备 / 票据 / 桥 / WS 透传 / 建任务策略 / 隧道 / 双宿主适配器 |
-| `plugin/core/tests/` | 128 项单测 + 1 跳过（`python -m pytest`） |
+| `plugin/core/tests/` | 182 项单测 + 1 跳过（`python -m pytest`） |
 | `plugin/plugin.yaml` | 插件清单（`kind: standalone`，`requires_hermes >= 0.23`） |
 | `plugin/desktop/plugin.js` | 渲染进程半：侧栏导航「Hermes移动伴侣」+ 面板 UI，纯 ESM |
 | `plugin/dashboard/plugin_api.py` | 面板后端薄壳：同进程内起桥、出码、取设备列表 |
@@ -73,7 +73,7 @@ HERMES_HOME=/path/to/home bash scripts/install-plugin.sh   # 装到指定 HERMES
 
 ```bash
 cd plugin/core
-python -m pytest          # 128 passed, 1 skipped
+python -m pytest          # 182 passed, 1 skipped
 node ../services/tunnel-enroll-hermes/test/enroll-worker.mjs   # 28 通过（零网络）
 ```
 
@@ -126,6 +126,30 @@ GUI 应用启动的进程继承不到用户 shell 的 `PATH`，「我明明装�
 `Python-urllib/3.x` 会被挡（`403 error code: 1010`）——同一枚凭证用 `curl` 200、用裸 urllib
 403，差别只在 UA。开通器固定发 `Hermes-Companion/<version>`；自建 Worker 换域名时要么
 沿用这个 UA，要么在 WAF 上为该路由开例外。
+
+## 面板：两条通道、两张配对码
+
+面板顶部是应用图标 + 产品名 + 主机状态，右侧「停止连接」为两段式确认（避免误触断掉在用手机）。
+下方两张连接卡并列：**局域网**与**远程**各自显示地址、状态、「开启连接 / 生成配对码 / 重新连接」
+与**专属二维码**。后端 `status.pairings` 按 `lan` / `tunnel` 分别签发，切通道不再把另一张码作废；
+旧客户端仍可读 `status.pairing`（当前主通道）。远程未开通固定地址时，卡里直接给「开通固定地址」按钮。
+
+## 连接加固
+
+| 措施 | 实现 | 作用 |
+|---|---|---|
+| 零入站端口 | cloudflared 主动出站；DNS 用 CNAME 指向 `<tunnel-id>.cfargotunnel.com` | 路由器无需开端口，公网扫不到真实 IP |
+| 固定地址 + 兜底 | 命名隧道优先；无凭据退回 quick tunnel 并明确标「临时地址」 | 地址长期稳定，降级路径可见 |
+| WS Host 一致 | ingress 的 `originRequest.httpHostHeader` 固定为对外域名 | 避免 `host_mismatch` 导致 WebSocket 升级被拒 |
+| Host 白名单 | 桥只认回环 / 私网 IP / 当前配对地址 / `*.trycloudflare.com` / 显式白名单 | 挡 DNS rebinding；未知 Host 返回 403 |
+| 隧道自愈 | 后台 watchdog 每 5s 检查子进程，死了按 2s→30s 退避重拉 | cloudflared 被杀后自动恢复，不必回到电脑前手点 |
+| 管理面不外露 | 插件 `/start`、`/stop`、`/pairing`、`/revoke` 拒 CF 边缘头 | 隧道只开放数据面 |
+| 可选 Cloudflare Access | `HERMES_TUNNEL_REQUIRE_ACCESS=1` + Access 身份/服务令牌头 | 认证在 Cloudflare 边缘完成，未认证请求到不了桥；LAN 不受影响 |
+| 凭证落盘 | tunnel token 0600，且只走 `TUNNEL_TOKEN` 环境变量，不进 argv / 日志 / 诊断 | `ps` 与面板都看不到 token |
+
+开通 Access 时，在 Zero Trust 里给远程子域建 Access 应用与策略（建议服务令牌），
+手机端按策略发送 `CF-Access-Client-Id` / `CF-Access-Client-Secret`；桥侧可选校验
+`CF-Access-Authenticated-User-Email`（`cloudflare.env.example` 有模板）。不启用 Access 时行为不变。
 
 ## 目录上架与风险披露
 
