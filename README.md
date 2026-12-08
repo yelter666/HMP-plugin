@@ -54,6 +54,24 @@ hermes plugins install yelter666/HMP-plugin#plugin \
 
 **升级**：`hermes plugins update hermes-companion`（走 `git ls-remote`，推 `main` 即生效）。
 
+### 从 Hermes 桌面端「从 Git 安装」粘贴地址
+
+桌面端那个安装框**只扫仓库根目录**找 `plugin.yaml` / `desktop/plugin.js`，
+而本包的清单在子目录 `plugin/` 里，所以裸仓库地址会直接报
+`No agent or desktop plugin artifacts found in this repository.`
+——不是仓库坏了，是少了子目录后缀。下面三种写法等价，都能装上：
+
+| 粘这个 | 说明 |
+|---|---|
+| `https://github.com/yelter666/HMP-plugin#plugin` | 推荐，最短 |
+| `https://github.com/yelter666/HMP-plugin/tree/main/plugin` | 直接粘浏览器地址栏里的 URL |
+| `yelter666/HMP-plugin/plugin` | 简写，`hermes plugins install` 同样吃 |
+
+只有 `https://github.com/yelter666/HMP-plugin`（不带后缀）会失败：
+`#plugin` 就是仓库里的包目录名，去掉它等于让安装器去根目录找包。
+已经装过再点安装会提示 `already exists. Enable force reinstall to replace it.`，
+那是**正常的**——说明它认出了同一份包，不是重复安装失败。
+
 > 本期**不走**官方策展目录（决策与依据见 `docs/distribution.md`）。
 > `catalog/hermes-companion.yaml` 已备好并 pin 到当前版本，契约稳定后再提 PR；
 > 在那之前 `hermes plugins search companion` 搜不到我们，这是预期行为，不是装错了。

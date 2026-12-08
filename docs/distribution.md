@@ -110,6 +110,43 @@ README 里已经写了这条路径（`README.md:47`），且 `#subdir` 语法经
 | 审核风险 | 无（不经过目录） |
 | 风险 | 跟 `main` 升级意味着**没有 SHA 钉死保护**，建议文档引导用户用 `--ref` 固定 |
 
+#### B.1 桌面端「从 Git 安装」对话框的裸地址陷阱（2026-12-08 实测）
+
+用户在桌面端点「从 Git 安装」时，最自然的动作是粘
+`https://github.com/yelter666/HMP-plugin`，然后收到
+`No agent or desktop plugin artifacts found in this repository.`
+
+根因（读源码 + 跑真实函数确认，不是猜）：`apps/desktop/electron/desktop-plugin-install.ts`
+的 `probePluginRepo()` 解析标识符后，把 **`pluginRoot`（= clone 根目录，或 `#subdir` 指定的目录）**
+交给 `detectPluginComponents()`，只在**那一层**找 `plugin.yaml` / `plugin.js` / `desktop/plugin.js`。
+本包的清单在 `plugin/` 子目录，根目录只有 `docs/ services/ tools/ scripts/ catalog/`，
+于是 `agent=false, desktop=false` → 报错。
+
+用真实模块（`tsx` 直接 import 该 .ts）跑四种写法的结果：
+
+| 输入 | `resolvePluginGitUrl` | `probePluginRepo` | 安装结果 |
+|---|---|---|---|
+| `https://github.com/yelter666/HMP-plugin` | `subdir: null` | ❌ 上述报错 | — |
+| `https://github.com/yelter666/HMP-plugin#plugin` | `subdir: "plugin"` | ✅ agent+desktop，sha 取到 HEAD | ✅ 落到 `desktop-plugins/hermes-companion/plugin.js`（46,957 B） |
+| `https://github.com/yelter666/HMP-plugin/tree/main/plugin` | `subdir: "plugin"` | ✅ 同上 | ✅ 同上 |
+| `yelter666/HMP-plugin/plugin` | `subdir: "plugin"` | ✅ 同上 | ✅ 同上 |
+
+结论与取舍：
+
+- **不改包布局**。官方策展目录里 2,685 条有 846 条（31.5%）同样靠 `subdir` 定位包，
+  子目录包是生态里的常态；为了一条裸地址把 `plugin/` 拆到仓库根，代价是
+  `#plugin` 立刻失效（已装的用户 `update` 会报「子目录不存在」）、
+  提示词 / README / catalog / CI / 安装脚本全要跟着改，收益不成正比。
+- **把引导写到位**：README 首屏给了三种可粘写法，并说明裸地址为什么失败；
+  桌面端对话框自带「查看仓库 ↗」，用户点进去第一屏就能看到正确写法。
+- 若将来确实要求「裸地址也能装」，唯一的正解是**把包挪到仓库根**
+  （`plugin.yaml` + `desktop/` + `dashboard/` + `core/` 上移），届时必须
+  同步：应用内提示词、README、catalog `subdir`、CI `working-directory`、
+  `scripts/install-plugin.sh` 的 `$SRC_ROOT/plugin` 路径，并通知已装用户
+  `--force` 重装一次。**触发条件**：对外分发开始面向非技术用户，且
+  他们普遍先试对话框而不是照提示词执行。
+
+
 ---
 
 ### 渠道 C · 官网下载插件包 → `file://` 安装 — **兜底渠道**
