@@ -496,9 +496,6 @@ function CompanionPane() {
                       style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
                       children: (status && status.host_name) || t('hostFallback')
                     }),
-                    status && status.version
-                      ? jsx('span', { style: { flex: '0 0 auto' }, children: `v${status.version}` })
-                      : null
                   ]
                 })
               ] }),
@@ -744,9 +741,17 @@ function CompanionPane() {
           })
         : null,
 
-      jsx('div', {
-        className: 'mt-auto text-[0.625rem] leading-relaxed text-(--ui-text-tertiary)',
-        children: t('footnote')
+      // 底部：说明 + 版本号。版本号单独起一行——贴在主机名后面会被省略号一起截掉，
+      // 而排障时第一句要问的恰恰是「你装的是哪个版本」。
+      jsxs('div', {
+        className: 'mt-auto flex flex-col gap-1 text-[0.625rem] leading-relaxed text-(--ui-text-tertiary)',
+        children: [
+          jsx('div', { children: t('footnote') }),
+          jsx('div', {
+            style: { fontVariantNumeric: 'tabular-nums' },
+            children: status && status.version ? `v${status.version}` : ''
+          })
+        ]
       })
     ]
   })
