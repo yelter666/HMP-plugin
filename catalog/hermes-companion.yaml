@@ -1,4 +1,11 @@
 # 待提交到 NousResearch/hermes-agent 的 plugin-catalog/hermes-companion.yaml
+#
+# ⚠️ 本期不提交（2026-12-08 决策）：分发走「Git 直装 + 应用内引导」，
+# 见 docs/distribution.md。目录的价值是「陌生用户能搜到」，而我们的获客路径是
+# App 内引导（先装 App，再由 App 教用户装插件），搜索不是瓶颈；且目录每次发版
+# 都要走 SHA-bump PR 人审，会把发版节奏绑在别人的审核队列上。
+# 插件契约稳定、发版降到月度以下时再把这份提上去即可，内容已就绪。
+#
 # 提交前把 sha 换成你准备发布的那个提交的 40 位 SHA（目录只接受完整 SHA，
 # 不接受分支或 tag）；每次改 pin 都是新 PR，会被重新审阅。
 #
