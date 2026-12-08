@@ -20,10 +20,41 @@ from hermes_companion.api import build_router  # noqa: E402
 PREFIX = "/api/plugins/hermes-companion"
 
 
+def _flatten(app: FastAPI) -> list[tuple[str, object]]:
+    """把 app 上的路由摊平成 `[(完整路径, route)]`。
+
+    为什么需要这一层：FastAPI 0.165 / Starlette 1.x 起，`include_router` 不再把
+    子路由拍平进 `app.routes`，而是塞一个 `_IncludedRouter` 包装（prefix 藏在
+    `include_context` 里，真正的 APIRoute 在 `original_router.routes`）。旧版则
+    直接是 APIRoute 列表。两种形状都要认——这条测试的用意是**参数归类**，
+    不该被框架内部结构变更带红（CI 就是这么红的：`StopIteration`）。
+    """
+    flat: list[tuple[str, object]] = []
+
+    def walk(routes, prefix: str) -> None:
+        for route in routes:
+            path = getattr(route, "path", None)
+            if isinstance(path, str):
+                flat.append((prefix + path, route))
+                continue
+            inner = getattr(route, "original_router", None)
+            if inner is None:
+                continue
+            context = getattr(route, "include_context", None)
+            walk(getattr(inner, "routes", []), prefix + (getattr(context, "prefix", "") or ""))
+
+    walk(app.routes, "")
+    return flat
+
+
 def _route(suffix: str):
     app = FastAPI()
     app.include_router(build_router(object()), prefix=PREFIX)
-    return next(r for r in app.routes if getattr(r, "path", "") == f"{PREFIX}{suffix}")
+    wanted = f"{PREFIX}{suffix}"
+    for path, route in _flatten(app):
+        if path == wanted:
+            return route
+    raise AssertionError(f"路由没注册上：{wanted}；实际有 {[p for p, _ in _flatten(app)]}")
 
 
 def _is_required(field) -> bool:
@@ -63,8 +94,8 @@ def test_no_route_wants_request_as_a_query_param() -> None:
     app = FastAPI()
     app.include_router(build_router(object()), prefix=PREFIX)
     offenders = [
-        route.path
-        for route in app.routes
+        path
+        for path, route in _flatten(app)
         if "request" in [p.name for p in getattr(route, "dependant", type("_", (), {"query_params": []})).query_params]
     ]
     assert not offenders, f"这些路由把 Request 当成了 query 参数：{offenders}"
