@@ -6,7 +6,7 @@
 # 合入后 docs 构建会把目录发布成 live JSON，用户无需升级 Hermes 即可搜到。
 name: hermes-companion
 repo: https://github.com/yelter666/HMP-plugin
-sha: 9597f228db6cb793bc04e1359c14c8a420a0d5a5
+sha: 7f8bd21758bdf6a19b08a0b99a423262aa112a2a
 subdir: plugin
 description: Pair an iPhone or iPad with this Hermes host over LAN or tunnel; scan a QR code and run sessions from the phone.
 maintainer: yelter666
@@ -14,14 +14,14 @@ tier: community
 category: desktop
 requires_hermes: ">=0.23"
 title: "Hermes移动伴侣"
-version: "0.1.8"
+version: "0.1.9"
 readme: true
 platforms: [macos, linux, windows]
 image: ""
 screenshots: []
 known_issues:
   - "Remote mode without enrollment credentials falls back to a quick tunnel whose hostname changes on every restart; a stable address needs HERMES_ENROLL_TOKEN in $HERMES_HOME/companion/cloudflare.env."
-  - "security scan reports 5 tunnel_service cautions: the plugin spawns cloudflared (named tunnel with TUNNEL_TOKEN, quick tunnel via --url) when remote mode is selected."
+  - "security scan reports 17 tunnel_service cautions (caution tier, not dangerous): the plugin spawns cloudflared (named tunnel with TUNNEL_TOKEN, quick tunnel via --url) when remote mode is selected. `hermes plugins validate` passes."
 capabilities:
   provides_tools: []
   provides_hooks: []
