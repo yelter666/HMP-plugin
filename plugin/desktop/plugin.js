@@ -420,15 +420,9 @@ function CompanionPane() {
       if (nextMode === 'tunnel' && tunnel && tunnel.can_provision && !tunnel.hostname) {
         await getApi().rest('/tunnel/provision', { method: 'POST', body: {} })
       }
-      const started = await getApi().rest('/start', { method: 'POST', body: { mode: nextMode } })
-      // 新后端 start() 自动按通道出码；旧进程没有这一步时显式补一次。
-      const current = started && started.pairings
-        ? started
-        : await getApi().rest('/status')
-      const pool = current && current.pairings ? current.pairings : {}
-      if (!pool[nextMode]) {
-        await getApi().rest('/pairing', { method: 'POST', body: { mode: nextMode } })
-      }
+      // 只开连接，不出码：配对码必须手动点「生成配对码」才签发（3 分钟有效）。
+      // 码常驻等于持续敞开的兑换窗口；手动出码把暴露面收窄到确实要配对的几分钟。
+      await getApi().rest('/start', { method: 'POST', body: { mode: nextMode } })
     }, t('started'))
 
   const issue = nextMode =>
@@ -847,7 +841,7 @@ export default {
         provisioned: '固定地址已就绪',
         refresh: '重新生成',
         codeLeft: sec => `${sec}s 后失效`,
-        codeHint: '开启连接后即可生成配对码',
+        codeHint: '点上方「生成配对码」出码，3 分钟有效',
         scanHint: '手机扫码直接连，或复制链接粘贴',
         copyLink: '复制连接链接',
         copied: '已复制',
@@ -872,7 +866,7 @@ export default {
         diagnostic: '诊断信息',
         revoked: '已移除',
         openPanel: '打开移动伴侣面板',
-        footnote: '配对码 5 分钟有效，一次一用。两条通道各自独立，手机不会拿到任何 Hermes 票据。'
+        footnote: '配对码点「生成配对码」才签发，3 分钟有效、一次一用。两条通道各自独立，手机不会拿到任何 Hermes 票据。'
       },
       en: {
         title: 'Hermes Mobile Partner',
@@ -906,7 +900,7 @@ export default {
         provisioned: 'Fixed address ready',
         refresh: 'Regenerate',
         codeLeft: sec => `expires in ${sec}s`,
-        codeHint: 'Start a connection to generate a code',
+        codeHint: 'Tap "Generate pairing code" to issue one (valid for 3 min)',
         scanHint: 'Scan with the phone, or paste the link',
         copyLink: 'Copy pairing link',
         copied: 'Copied',

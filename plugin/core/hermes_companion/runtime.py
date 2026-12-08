@@ -144,25 +144,6 @@ class CompanionService:
             mode = "lan"
         return self.start(mode=mode)
 
-    def _ensure_initial_pairing(self, mode: str | None = None) -> None:
-        """点一次连接方式就出码，不用再手点「重新生成」。
-
-        `PairingPool.issue()` 每次都会换码，已有有效 offer 时直接复用，否则
-        重复调用 start 会让手机正要输入的旧码静默失效。双码面板按通道独立
-        出码：切到远程不该把局域网那张码换掉。
-        """
-        target = mode or self.state.mode
-        if self.state.pool.current_for(target) is not None:
-            return
-        try:
-            self.state.issue_pairing(target)
-        except PairingError as exc:
-            logger.warning("pairing not issued on start (%s): %s", target, exc.message)
-        except TicketError as exc:
-            if exc.code != "ADDR_UNKNOWN":
-                raise  # 地址之外的启动错误不该被出码逻辑吞掉
-            logger.warning("pairing not issued on start (%s): %s", target, exc.message)
-
     # ---- 生命周期 ----
     def start(self, *, mode: str = "lan", public_addr: str | None = None,
               port: int | None = None, adopt: bool = False) -> dict[str, Any]:
@@ -187,14 +168,12 @@ class CompanionService:
                     self.state.mode = "tunnel"
                     if changed:
                         self.state.pool.clear("tunnel")
-                    self._ensure_initial_pairing("tunnel")
                 else:
                     self.tunnel.port = self.state.port or 0
                     self._open_tunnel()
             elif mode == "lan":
                 self.state.mode = "lan"
                 self.state.public_addr = self.state.lan_addr
-                self._ensure_initial_pairing("lan")
             return self.status()
 
         existing = self._alive_bridge()
@@ -230,10 +209,9 @@ class CompanionService:
         else:
             self.state.public_addr = self.state.lan_addr
             self.state.mode = "lan"
-        # 桥一开就有局域网码；远程通了再补远程码。两张码并存、互不覆盖。
-        self._ensure_initial_pairing("lan")
-        if self.state.tunnel_addr:
-            self._ensure_initial_pairing("tunnel")
+        # 配对码不再随启动自动签发：面板上点「生成配对码」才出码（2026-12-08
+        # 用户拍板）。码常驻还意味着持续可被兑换的窗口；手动出码把暴露面
+        # 收窄到「确实要配对」的那几分钟。
         return self.status()
 
     def _open_tunnel(self) -> dict[str, Any]:
@@ -252,7 +230,6 @@ class CompanionService:
         self.state.public_addr = url
         if changed:
             self.state.pool.clear("tunnel")
-            self._ensure_initial_pairing("tunnel")
         return self.tunnel.snapshot()
 
     def provision_tunnel(self, port: int | None = None) -> dict[str, Any]:
@@ -321,16 +298,8 @@ class CompanionService:
             "device_limit": self.registry.limit,
             "tunnel": self.tunnel.snapshot(),
         })
-        # 面板每 3 秒取一次 status：任一条通道的码被扫掉或临期时各自补一张，
-        # 用户看到的两张二维码都不会停留在已经失效的旧码上。
-        # 显式取消与锁定码不补；地址不可用时也不该凭空造出一张码。
-        for target in ("lan", "tunnel"):
-            if self.running and self.state.pool.needs_refresh_for(target):
-                try:
-                    self.state.issue_pairing(target)
-                except (PairingError, TicketError) as exc:
-                    logger.warning("pairing auto-refresh skipped (%s): %s",
-                                   target, getattr(exc, "message", exc))
+        # 配对码由面板手动签发（点「生成配对码」），status 只如实上报现有状态：
+        # 被扫掉、过期就让它显示已失效，绝不自动补码——补码等于变相常驻可兑换窗口。
         pairings = {
             target: self._offer_view(self.state.pool.current_for(target))
             for target in ("lan", "tunnel")

@@ -46,18 +46,26 @@ class SingleBridgeTest(unittest.TestCase):
         finally:
             first.stop()
 
-    def test_start_issues_pairing_and_reuses_it(self):
-        """点一次连接方式就要有码；重复 start 不能把手机正在用的旧码换掉。"""
+    def test_start_does_not_auto_issue_and_manual_code_survives_start(self):
+        """2026-12-08 起 start 不再自动出码：码必须手动签发。
+
+        同时钉住「手动出的码不会被重复 start 悄悄换掉」——手机正扫着呢，
+        面板再点一次连接方式不能让旧码失效。
+        """
         service = CompanionService(_Host(self.home), hermes_home=self.home)
         try:
             first = service.start(mode="lan", port=0)
-            code = first["pairing"]["code"]
-            self.assertEqual(len(code), 6)
-            self.assertTrue(code.isdigit())
-            self.assertTrue(first["pairing"]["payload"].startswith("hermes://pair?"))
+            # start 后双通道都不该有码：出码权在用户手上。
+            self.assertIsNone(first["pairings"]["lan"])
+            self.assertIsNone(first["pairing"])
+
+            manual = service.issue_pairing(mode="lan")
+            self.assertEqual(len(manual["code"]), 6)
+            self.assertTrue(manual["code"].isdigit())
+            self.assertTrue(manual["payload"].startswith("hermes://pair?"))
 
             second = service.start(mode="lan", port=0)
-            self.assertEqual(second["pairing"]["code"], code)
+            self.assertEqual(second["pairings"]["lan"]["code"], manual["code"])
         finally:
             service.stop()
 
@@ -65,8 +73,8 @@ class SingleBridgeTest(unittest.TestCase):
         """输错次数用尽后锁死的码不能再展示；显式出码会换一把新的。"""
         service = CompanionService(_Host(self.home), hermes_home=self.home)
         try:
-            first = service.start(mode="lan", port=0)
-            old = first["pairing"]["code"]
+            service.start(mode="lan", port=0)
+            old = service.issue_pairing(mode="lan")["code"]
             for _ in range(PAIRING_MAX_ATTEMPTS):
                 with self.assertRaises(PairingError):
                     service.state.pool.consume("000000")
@@ -78,12 +86,8 @@ class SingleBridgeTest(unittest.TestCase):
         finally:
             service.stop()
 
-    def test_running_bridge_start_tunnel_reissues_code_for_new_addr(self):
-        """桥已运行时切远程：地址换了，配对码必须跟着换，不能停在局域网地址上。
-
-        旧行为是「桥在跑就什么都不做」，于是面板点「远程」后二维码仍指向局域网；
-        现在外部已就绪的隧道地址会被采纳并重新出码。
-        """
+    def test_tunnel_issue_uses_tunnel_addr(self):
+        """桥已运行时切远程：手动出码必须指向隧道地址，不能停在局域网地址上。"""
         service = CompanionService(_Host(self.home), hermes_home=self.home)
         try:
             service.start(mode="lan", port=0)
@@ -92,8 +96,9 @@ class SingleBridgeTest(unittest.TestCase):
             self.assertTrue(status["running"])
             self.assertEqual(status["mode"], "tunnel")
             self.assertEqual(status["public_addr"], "https://tunnel.example")
-            pairing = status.get("pairing")
-            self.assertIsNotNone(pairing)
+            # 切通道不再自动出码；手动签发时地址必须已是隧道地址。
+            self.assertIsNone(status["pairing"])
+            pairing = service.issue_pairing(mode="tunnel")
             self.assertEqual(pairing["addr"], "https://tunnel.example")
             self.assertEqual(pairing["mode"], "tunnel")
             self.assertNotEqual(pairing["addr"], lan_addr)
@@ -147,19 +152,22 @@ class SingleBridgeTest(unittest.TestCase):
 
 
     def test_status_exposes_both_pairings(self):
-        """双码面板的数据契约：status.pairings 必须按通道各给一张。"""
+        """双码面板的数据契约：手动出码后 status.pairings 必须按通道各给一张。"""
         service = CompanionService(_Host(self.home), hermes_home=self.home)
         try:
             first = service.start(mode="lan", port=0)
-            lan = first["pairings"]["lan"]
-            self.assertIsNone(first["pairings"]["tunnel"])
+            self.assertIsNone(first["pairings"]["lan"])
+            lan = service.issue_pairing(mode="lan")
 
             status = service.start(mode="tunnel", public_addr="https://tunnel.example")
             self.assertEqual(status["pairings"]["lan"]["code"], lan["code"])
+            self.assertIsNone(status["pairings"]["tunnel"])
+            tunnel = service.issue_pairing(mode="tunnel")
+            status = service.status()
             self.assertEqual(status["pairings"]["tunnel"]["addr"], "https://tunnel.example")
             self.assertEqual(status["pairing"]["mode"], "tunnel")
             # 远程码带 LAN 兜底；局域网码不带自己当兜底。
-            self.assertIn("lan=", status["pairings"]["tunnel"]["payload"])
+            self.assertIn("lan=", tunnel["payload"])
             self.assertNotIn("lan=", lan["payload"])
         finally:
             service.stop()

@@ -12,7 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from hermes_companion.constants import PAIRING_MAX_ATTEMPTS  # noqa: E402
+from hermes_companion.constants import PAIRING_MAX_ATTEMPTS, PAIRING_TTL_SECONDS  # noqa: E402
 from hermes_companion.pairing import (  # noqa: E402
     PairingError,
     PairingOffer,
@@ -143,21 +143,16 @@ class OfferTest(unittest.TestCase):
         self.assertIn("重新生成", ctx.exception.message)
         self.assertNotIn("当前没有可用", ctx.exception.message)
 
-    def test_needs_refresh_only_for_used_expired_or_near_expiry(self):
-        """显式取消与锁定都不能被自动补码覆盖。"""
+    def test_expired_code_reports_three_minute_ttl(self):
+        """过期报错的文案与 TTL 常量一致（2026-12-08 起为 3 分钟）。"""
         pool = PairingPool()
         offer = pool.issue(mode="lan", addr="http://a:1", install_id="i")
-        self.assertFalse(pool.needs_refresh)
-        pool.consume(offer.code)
-        self.assertTrue(pool.needs_refresh)
-        pool.clear()
-        self.assertFalse(pool.needs_refresh)
-        locked = pool.issue(mode="lan", addr="http://a:1", install_id="i")
-        for _ in range(PAIRING_MAX_ATTEMPTS):
-            with self.assertRaises(PairingError):
-                pool.consume("000000")
-        self.assertIsNone(pool.current)
-        self.assertFalse(pool.needs_refresh)
+        # 把码拨回 3 分钟以前：过期走退休摘要路径，给出精确的 TTL 文案。
+        pool._offers["lan"].created_at = time.time() - (PAIRING_TTL_SECONDS + 10)
+        with self.assertRaises(PairingError) as ctx:
+            pool.consume(offer.code)
+        self.assertEqual(ctx.exception.code, "PAIRING_EXPIRED")
+        self.assertIn("3 分钟", ctx.exception.message)
 
 
 class DualModePoolTest(unittest.TestCase):

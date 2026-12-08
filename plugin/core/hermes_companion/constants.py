@@ -10,7 +10,7 @@ BRIDGE_BIND_HOST = "0.0.0.0"  # 桥自己绑 LAN；Hermes 自身永远只绑回�
 
 # ---- 配对 ----
 PAIRING_CODE_DIGITS = 6
-PAIRING_TTL_SECONDS = 300     # 出码后 5 分钟内可兑
+PAIRING_TTL_SECONDS = 180     # 出码后 3 分钟内可兑（2026-12-08 由 5 分钟收紧）
 PAIRING_MAX_ATTEMPTS = 5      # 同一码允许的失败次数，超出即作废
 
 # ---- 设备 ----

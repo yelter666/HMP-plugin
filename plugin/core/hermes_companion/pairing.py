@@ -174,7 +174,9 @@ class PairingOffer:
         if self.redeemed:
             raise PairingError("PAIRING_ALREADY_USED", "配对码已被使用，请重新出码")
         if self.expired(now):
-            raise PairingError("PAIRING_EXPIRED", "配对码已过期，请重新出码", retryable=True)
+            raise PairingError("PAIRING_EXPIRED",
+                               f"配对码已过期（{PAIRING_TTL_SECONDS // 60} 分钟有效），请重新出码",
+                               retryable=True)
         if self.attempts >= PAIRING_MAX_ATTEMPTS:
             raise PairingError("PAIRING_LOCKED", "尝试次数过多，请重新出码")
         if install_id and install_id != self.install_id:
@@ -226,21 +228,6 @@ class PairingPool:
     def current(self) -> PairingOffer | None:
         """旧调用方视角：当前主通道的码。新代码请用 current_for(mode)。"""
         return self.current_for(self._default_mode)
-
-    def needs_refresh_for(self, mode: str) -> bool:
-        """该通道可自动补码的情形：已核销/已过期/临期。
-        显式取消与尝试次数锁定都必须保持「无可用码」，不能被自动补码覆盖。"""
-        offer = self._offers.get(mode)
-        if self._suppressed.get(mode) or offer is None:
-            return False
-        if offer.attempts >= PAIRING_MAX_ATTEMPTS:
-            return False
-        return offer.redeemed or offer.expired() or offer.remaining <= 30
-
-    @property
-    def needs_refresh(self) -> bool:
-        """旧调用方视角：当前主通道是否需要补码。"""
-        return self.needs_refresh_for(self._default_mode)
 
     def issue(self, *, mode: str, addr: str, install_id: str,
               lan: str | None = None, host_name: str = "") -> PairingOffer:
@@ -308,7 +295,7 @@ class PairingPool:
             return PairingError("PAIRING_NONE",
                                 "这个配对码已被新版替换，请扫面板上的新二维码", retryable=True)
         if reason == "PAIRING_EXPIRED":
-            return PairingError("PAIRING_EXPIRED", f"配对码已过期（5 分钟有效），{hint}", retryable=True)
+            return PairingError("PAIRING_EXPIRED", f"配对码已过期（3 分钟有效），{hint}", retryable=True)
         return PairingError("PAIRING_LOCKED", f"配对码尝试次数过多，{hint}", retryable=True)
 
     def clear(self, mode: str | None = None) -> None:
