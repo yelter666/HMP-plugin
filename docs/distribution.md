@@ -9,17 +9,32 @@
 
 ## 0. 结论先行
 
+> **决策（2026-12-08）**：走 **B（Git 直装）+ D（应用内引导）** 两条。
+> 官方目录（A）暂不提交，官网离线包（C）暂不做。
+
 | 问题 | 结论 |
 |---|---|
 | 有没有官方插件市场？ | **有**，是策展目录（curated catalog），当前 **2917 条**，Desktop 端有 `/marketplace` 页面 |
 | 我们能不能上？ | **能**。`hermes plugins validate` 已判定 `Validation passed`（仅 security scan 为 caution 级，非 dangerous） |
 | 上架后怎么升级？ | **只能靠向 `hermes-agent` 提 SHA-bump PR**，目录明令禁止插件自带自更新器 |
-| 要不要官网发插件包？ | **要，但定位为兜底渠道**（内网 / 无法访问 GitHub / 需要固定版本的场景），不是主渠道 |
-| 主推荐路径 | **目录上架（主） + Git 直装（保底，已可用） + 应用内引导（兜底）** |
+| 本期走哪条？ | **B + D**：Git 直装做安装/升级主路径，App 内提示词做兜底引导 |
+| 为什么不上目录？ | 目录更新受制于外部人审（每次发版等 PR 合并），而 B 推 `main` 即生效；插件仍在快速迭代期，先保住发版速度 |
+| 什么时候再上目录？ | 插件契约稳定、发版频率降到月度以下时，把 `catalog/hermes-companion.yaml` 提 PR 即可（条目已写好并 pin 到 0.1.9） |
 
-一句话：**别再走「下载 zip 丢给用户装」这条路做主渠道** —— Hermes 已经把
-「目录 → `hermes plugins install` → `hermes plugins update`」做成了完整闭环，
-我们只要把条目提进去，用户升级就是一条命令（或桌面端一个按钮）。
+一句话：**安装与升级都收敛到 `hermes plugins install yelter666/HMP-plugin#plugin` 这一条命令**，
+App 内的提示词直接把这行命令交给桌面端 Hermes 执行，用户不需要知道 GitHub、也不需要下载 zip。
+
+### 0.1 两条渠道的分工
+
+| 渠道 | 承担什么 | 具体形态 |
+|---|---|---|
+| **B · Git 直装** | 安装 + 升级的唯一真源 | `hermes plugins install yelter666/HMP-plugin#plugin`；升级 `hermes plugins update hermes-companion`（走 `git ls-remote`，推 `main` 即生效） |
+| **D · 应用内引导** | 让不会开终端的用户也能装 | App 启动页第 2 步的「复制提示词」卡片，文案里已写死上面那条命令，粘给桌面端 Hermes 即可 |
+
+### 0.2 为什么不选 A / C（决策依据）
+
+- **不选 A（目录）**：规则 1 要求人工合并、规则 4 要求每次 SHA bump 都走新 PR。插件现在每次发版都改桥契约（0.1.8→0.1.9 就动了配对码语义），等 PR 合并会把发版节奏绑在别人的审核队列上。目录条目的价值是「陌生用户能搜到」，而我们的获客路径是 App 内引导——用户先装 App，再由 App 教他装插件，搜索不是瓶颈。
+- **不选 C（官网 zip）**：本地包没有 origin，`check-updates` 直接归为 manual/unupdatable，等于放弃升级能力，要自己造一套更新基建。规则 3 的措辞（"Keep the updater in the standalone distribution"）说明官方预期独立分发版自带更新器——那正是 B 已经免费给我们的东西。
 
 ---
 
@@ -158,10 +173,10 @@ hermes plugins install file:///Users/<user>/Downloads/hermes-companion-0.1.9
 
 | 渠道 | 用户摩擦 | 升级能力 | 可控性 | 审核 | 基建成本 | 定位 |
 |---|---|---|---|---|---|---|
-| **A 官方目录** | ★☆☆☆☆ 最低 | ★★★☆☆ 中（等 PR） | ★★★☆☆ 中 | 需 PR 人审 | 低（提 PR） | **主** |
-| **B Git 直装** | ★★☆☆☆ 低 | ★★★★★ 高（推 main 即生效） | ★★☆☆☆ 低 | 无 | **零** | **保底（已可用）** |
-| C 官网包 `file://` | ★★★★★ 最高 | ☆☆☆☆☆ 无 | ★★★★★ 最高 | 无 | 中（打包+发版页） | 兜底 |
-| D 应用内引导 | ★★☆☆☆ 低 | 跟随 A/B | — | — | **零（已有）** | 兜底引导 |
+| **A 官方目录** | ★☆☆☆☆ 最低 | ★★★☆☆ 中（等 PR） | ★★★☆☆ 中 | 需 PR 人审 | 低（提 PR） | 备用（契约稳定后再上） |
+| **B Git 直装** | ★★☆☆☆ 低 | ★★★★★ 高（推 main 即生效） | ★★☆☆☆ 低 | 无 | **零** | **主（已启用）** |
+| C 官网包 `file://` | ★★★★★ 最高 | ☆☆☆☆☆ 无 | ★★★★★ 最高 | 无 | 中（打包+发版页） | 暂不做 |
+| D 应用内引导 | ★★☆☆☆ 低 | 跟随 B | — | — | **零（已实现）** | **主（已启用）** |
 | E Pack | — | — | — | — | 低 | 暂不用 |
 
 ---
@@ -200,25 +215,35 @@ notes_url: https://www.szhongchen.cn/hermes-companion/changelog
 
 ---
 
-## 5. 推荐路线图
+## 5. 落地路线（B + D）
 
-### 阶段 1（本周，零审核依赖）— 把 B 与 D 打磨到能自助
-1. README / 应用内文案统一给出一条命令：
-   `hermes plugins install yelter666/HMP-plugin#plugin`
-2. 发版流程固化为：`bump plugin.yaml version` → `commit` → `tag` → 更新 `catalog/*.yaml` 的 `sha`。
-3. 在 App 的「找不到插件？」排障卡里补上这条命令（当前只有目录路径提示）。
+### 已完成
+1. **B 渠道可用**：`hermes plugins install yelter666/HMP-plugin#plugin` 经源码确认走 `#subdir` 分支，安装后是 tracked git install，`check-updates` 用 `git ls-remote` 比对 `main`。
+2. **D 渠道写死命令**：`PairingView.installPrompt` 第 1 条已改为
+   `hermes plugins install yelter666/HMP-plugin#plugin`（+ 已装则 `hermes plugins update hermes-companion`），
+   桌面端 Hermes 拿到就能直接执行，不必去市场里搜一个搜不到的名字。
+3. **排障卡同步**：启动页「找不到插件？」把原来的 `~/.hermes/plugins/hermes-companion` 目录提示换成可执行的安装命令。
+4. **握手版本闸门**：App 读桥 `/health` 的 `version`，低于 `PluginVersion.minimum`（0.1.9）直接拒绝配对并提示升级，
+   避免「旧桥 + 新 App」静默不兼容。
 
-### 阶段 2（下一个稳定版）— 提 PR 进目录（渠道 A）
-1. `hermes plugins validate plugin/` 必须保持 `Validation passed`（已达成）。
-2. 把 `catalog/hermes-companion.yaml` 的 `sha` 换成准备发布的 40 位提交、`version` 对齐。
-3. 向 `NousResearch/hermes-agent` 提 PR，PR 描述里**主动解释** `tunnel_service` caution：
-   插件在远程模式下会 spawn `cloudflared`（named tunnel 用 `TUNNEL_TOKEN`，quick tunnel 用 `--url`），
-   这是功能必需，不是隐蔽外联。
-4. 合入后，`hermes plugins search companion` 即可返回我们（目前同类为 0 条，是空白品类）。
+### 发版流程（每次改插件都走这条）
+```bash
+# 1. 改代码，跑测试
+cd plugin/core && python3 -m pytest tests -q --basetemp=/tmp/hmp-pytest
+# 2. 自检门禁
+hermes plugins validate plugin/
+# 3. bump 版本（三处对齐：plugin.yaml / __init__.py / dashboard/manifest.json）
+# 4. 提交并推送
+git commit -am "feat(...): ..." && git push origin main
+# 5. 用户侧升级（推 main 后即生效）
+hermes plugins update hermes-companion
+```
+> 若某次改了 App 依赖的桥契约（新 RPC、新语义），必须同时抬 `PluginVersion.minimum`，
+> 并在第 6 节兼容矩阵里加一行。
 
-### 阶段 3（有企业/离线需求时）— 官网包（渠道 C）
-1. 官网（www.szhongchen.cn）出「离线安装包」页，提供 zip + `sha256` + `scripts/install-plugin.sh`。
-2. 明确标注：离线包**不支持自动更新**，升级需重新下载。
+### 未来再考虑（触发条件明确，不主动做）
+- **A 目录**：插件契约连续两个版本无破坏性变更、发版频率降到月度以下时，把 `catalog/hermes-companion.yaml` 提 PR。
+- **C 官网包**：出现「内网隔离 / 无法访问 GitHub」的真实用户需求时再做。
 
 ---
 
@@ -238,11 +263,12 @@ notes_url: https://www.szhongchen.cn/hermes-companion/changelog
 
 ## 7. 待办清单
 
-- [ ] 把 `catalog/hermes-companion.yaml` 的 `version` 更新为 `0.1.9`、`sha` 更新为发布提交
-- [ ] App 侧握手校验桥 `version` 下限，低于则提示升级（当前缺失）
-- [ ] App「找不到插件？」排障卡补上 `hermes plugins install yelter666/HMP-plugin#plugin`
-- [ ] 向 `NousResearch/hermes-agent` 提目录 PR（阶段 2）
-- [ ] 官网离线包页（阶段 3，按需）
+- [x] `catalog/hermes-companion.yaml` pin 到 0.1.9（**保留备用，本期不提交 PR**）
+- [x] App 握手校验桥 `version` 下限（`PluginVersion.minimum = 0.1.9`），低于则拒绝配对并提示升级
+- [x] App 启动页「找不到插件？」与提示词补上 `hermes plugins install yelter666/HMP-plugin#plugin`
+- [x] 启动页布局：说明窗口外固定、窗口内滚动
+- [ ] 每次改桥契约时同步抬 `PluginVersion.minimum` 并更新第 6 节兼容矩阵
+- [ ] （条件触发）契约稳定后再提目录 PR
 
 ---
 

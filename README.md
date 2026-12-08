@@ -38,7 +38,7 @@ iPhone / iPad ──dt_ 设备令牌（LAN / 隧道）──► 桥（0.0.0.0:31
 | `tools/smoke/` | 桥冒烟（真端口 10 项）+ M2 真实网关链路（`p2_ws_real_smoke.py`） |
 | `services/tunnel-enroll-hermes/` | 固定地址开通服务（Cloudflare Worker，`hermes-enroll.aimobile.top`）；与 DSH 的 `dsh-tunnel-enroll` 完全隔离 |
 
-## 从市场安装（用户路径，无需本地脚本）
+## 安装（Git 直装，用户路径，无需本地脚本）
 
 `plugin/` 是自包含包：`plugin/core/hermes_companion` 随包发布，安装后不缺核心。
 公开仓库，任何人都能从 GitHub 安装到指定提交，不依赖克隆本仓库或跑安装脚本：
@@ -50,9 +50,13 @@ hermes plugins install yelter666/HMP-plugin#plugin \
 
 安装后 Hermes 自己把 `plugins/hermes-companion/desktop/` 镜像成
 `desktop-plugins/hermes-companion/` 并写 `.hermes-package.json` 指纹；
-只有等不及 Rescan 时才需要下面的本机安装脚本。目录上架后，
-`hermes plugins search companion` 才会返回结果，安装简化为
-`hermes plugins install hermes-companion`。
+只有等不及 Rescan 时才需要下面的本机安装脚本。
+
+**升级**：`hermes plugins update hermes-companion`（走 `git ls-remote`，推 `main` 即生效）。
+
+> 本期**不走**官方策展目录（决策与依据见 `docs/distribution.md`）。
+> `catalog/hermes-companion.yaml` 已备好并 pin 到当前版本，契约稳定后再提 PR；
+> 在那之前 `hermes plugins search companion` 搜不到我们，这是预期行为，不是装错了。
 
 ## 安装（本机调试快捷方式）
 
