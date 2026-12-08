@@ -366,6 +366,7 @@ class _Handler(BaseHTTPRequestHandler):
                 name=str(body.get("device_name") or "iPhone"),
                 platform=str(body.get("platform") or ""),
                 app_version=str(body.get("app_version") or ""),
+                client_id=str(body.get("client_id") or ""),
             )
             self._send(HTTPStatus.OK, {
                 "ok": True,

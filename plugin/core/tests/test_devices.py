@@ -85,6 +85,38 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(len(data["devices"]), 1)
         self.assertEqual(data["devices"][0]["token_hash"], device.token_hash)
 
+    def test_repair_reuses_device_id_and_rotates_token(self):
+        """同一 client_id 重新扫码 = 更新记录，不是新增一行（2026-12-08 去重）。"""
+        device, token1, _ = self.registry.register(name="iPhone", client_id="cid-1")
+        device.created_at = 1000.0
+        self.registry.save()
+
+        updated, token2, evicted = self.registry.register(
+            name="大葉的 iPhone", client_id="cid-1")
+
+        self.assertEqual(evicted, [])
+        self.assertEqual(self.registry.count(), 1)
+        self.assertEqual(updated.device_id, device.device_id)
+        # created_at 保留首配时间；名字已更新；新 token 立即生效、旧的失效。
+        self.assertEqual(updated.created_at, 1000.0)
+        self.assertEqual(updated.name, "大葉的 iPhone")
+        self.assertIsNotNone(self.registry.verify(token2))
+        self.assertIsNone(self.registry.verify(token1))
+
+    def test_repair_survives_reload(self):
+        """client_id 要落盘：桥重启后重扫码仍能认出同一台设备。"""
+        self.registry.register(name="iPhone", client_id="cid-1")
+        reloaded = DeviceRegistry(self.path, limit=2)
+        device, _, _ = reloaded.register(name="iPhone", client_id="cid-1")
+        self.assertEqual(reloaded.count(), 1)
+        self.assertEqual(device.client_id, "cid-1")
+
+    def test_blank_client_id_keeps_legacy_behavior(self):
+        """不带 client_id 的旧客户端：照旧每次新建记录，行为向后兼容。"""
+        self.registry.register(name="old-app")
+        device, _, _ = self.registry.register(name="old-app")
+        self.assertEqual(self.registry.count(), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

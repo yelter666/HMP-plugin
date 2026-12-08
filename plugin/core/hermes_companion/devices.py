@@ -35,6 +35,9 @@ class Device:
     last_seen_at: float
     platform: str = ""
     app_version: str = ""
+    # App 端稳定标识（UUID）。同一 client_id 重新扫码 = 更新记录，不新增行。
+    # 旧版落盘文件没有这个字段，默认空串兼容读取。
+    client_id: str = ""
 
     def to_public(self) -> dict:
         """给 UI 的视图：绝不带 salt / token_hash。"""
@@ -131,20 +134,42 @@ class DeviceRegistry:
         return n
 
     # ---- 注册与鉴权 ----
-    def register(self, *, name: str, platform: str = "", app_version: str = "") -> tuple[Device, str, list[str]]:
+    def register(self, *, name: str, platform: str = "", app_version: str = "",
+                 client_id: str = "") -> tuple[Device, str, list[str]]:
         """登记一台设备，返回 (device, 明文 token, 被挤占的 device_id 列表)。
 
         明文 token 只在这一刻存在，之后永久不可取回。
+
+        同一台手机重新扫码不是新增一行：`client_id`（App 端生成的稳定 UUID）
+        命中已有记录时，就地更新设备名/平台/版本与令牌，复用原 device_id——
+        否则每次重扫码都会在面板上多出一台「设备」，列表很快被同一条 iPhone
+        刷满。不带 client_id 的旧客户端走原路径（新建），行为向后兼容。
         """
         evicted: list[str] = []
+        existing: Device | None = None
+        if client_id:
+            existing = next((d for d in self._devices if d.client_id == client_id), None)
+
+        token = new_token()
+        salt = secrets.token_hex(16)
+        now = time.time()
+
+        if existing is not None:
+            # 更新而非新增：created_at 保留首配时间，token 换新（旧的立即失效）。
+            existing.name = (name or existing.name or "未命名设备").strip()[:DEVICE_NAME_MAX]
+            existing.platform = (platform or existing.platform)[:32]
+            existing.app_version = (app_version or existing.app_version)[:32]
+            existing.last_seen_at = now
+            existing.salt = salt
+            existing.token_hash = _hash(salt, token)
+            self.save()
+            return existing, token, evicted
+
         while len(self._devices) >= self.limit:
             victim = min(self._devices, key=lambda d: d.last_seen_at)
             evicted.append(victim.device_id)
             self._devices.remove(victim)
 
-        token = new_token()
-        salt = secrets.token_hex(16)
-        now = time.time()
         device = Device(
             device_id="dev_" + secrets.token_hex(8),
             name=(name or "未命名设备").strip()[:DEVICE_NAME_MAX],
@@ -155,6 +180,7 @@ class DeviceRegistry:
             platform=platform[:32],
             app_version=app_version[:32],
         )
+        device.client_id = client_id[:64]
         self._devices.append(device)
         self.save()
         return device, token, evicted
