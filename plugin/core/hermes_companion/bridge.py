@@ -103,10 +103,14 @@ def host_is_trusted(host_header: str, state: "BridgeState") -> bool:
 
 # 桥自持的方法表：不经过网关，本进程直接答完。
 # 新增一条就加进这里，别塞 ALLOWED_METHODS —— 转发到上游只会被判「未知方法」。
+# mkdir/put 是本表里仅有的两个**写**操作：安全边界收在 workspace 模块内部
+# （home 之内、白名单扩展名、体积上限、同名避让），调用方不得绕过。
 _LOCAL_METHODS: dict[str, Any] = {
     workspace.METHOD: workspace.list_directories,
     workspace.ARTIFACTS_METHOD: workspace.list_artifacts,
     workspace.READ_METHOD: workspace.read_file,
+    workspace.MKDIR_METHOD: workspace.create_directory,
+    workspace.PUT_METHOD: workspace.write_file,
 }
 
 

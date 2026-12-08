@@ -29,6 +29,8 @@ MAX_ENTRIES = 200
 METHOD = "workspace.list"
 ARTIFACTS_METHOD = "workspace.artifacts"
 READ_METHOD = "workspace.read"
+MKDIR_METHOD = "workspace.mkdir"
+PUT_METHOD = "workspace.put"
 
 # 产物扫描只看这些后缀：报告、代码、网页、办公文档、图片。
 # 刻意**不含** `.env` / 无后缀的私钥 / 凭据文件——「能看报告」不等于「能翻密钥」。
@@ -61,6 +63,10 @@ MAX_PATH_CANDIDATES = 200
 # 单个文件读取上限。手机端是「看一眼」，不是下载——超过就走系统分享，别再往 WS 里塞。
 MAX_TEXT_BYTES = 1_500_000
 MAX_BINARY_BYTES = 8 * 1024 * 1024
+
+# workspace.put 的体积上限：与 read 的二进制上限对齐——「能写回的」至少要
+# 「能读回来」。base64 解码后的明文长度按此校验。
+MAX_PUT_BYTES = MAX_BINARY_BYTES
 
 
 class WorkspaceError(Exception):
@@ -151,6 +157,101 @@ def error_frame(msg_id: Any, exc: WorkspaceError, method: str = METHOD) -> dict[
             "message": exc.message,
             "data": {"code": exc.code, "method": method, "source": "hermes-companion-bridge"},
         },
+    }
+
+
+# ---------------------------------------------------------------- 写入（受控）
+
+def create_directory(params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """在 home 内新建一层文件夹（手机端「工作区设置 → 新建文件夹」）。
+
+    边界刻意收窄：父目录必须已存在（不递归创建）、目录名不得以点开头、
+    不允许覆盖同名。任务工作区是用户的文件树，桥只开一个「够用」的口子。
+    """
+    params = params or {}
+    raw = str(params.get("path") or "").strip()
+    if not raw:
+        raise WorkspaceError("PATH_REQUIRED", "缺少要新建的文件夹路径")
+    target = _resolve(raw)
+
+    if target == _home():
+        raise WorkspaceError("PATH_EXISTS", "主目录本身已存在")
+    if any(part.startswith(".") for part in target.parts[1:]):
+        raise WorkspaceError("PATH_DENIED", "不创建隐藏文件夹")
+    if target.exists():
+        raise WorkspaceError("PATH_EXISTS", "同名文件或文件夹已存在")
+    parent = target.parent
+    if not parent.is_dir():
+        raise WorkspaceError("PATH_NO_PARENT", "上级文件夹不存在，请先逐级创建")
+
+    try:
+        target.mkdir()
+    except PermissionError:
+        raise WorkspaceError("PATH_DENIED", "没有权限在这个位置创建文件夹")
+    except OSError:
+        raise WorkspaceError("PATH_UNREADABLE", "文件夹创建失败")
+    return {"ok": True, "path": str(target), "name": target.name}
+
+
+def write_file(params: dict[str, Any] | None = None) -> dict[str, Any]:
+    """把一个附件写进主机文件树（手机端「+ → 文件 / 相册 / 拍照」）。
+
+    安全面与只读侧完全一致：home 之内、扩展名白名单、单文件 ≤ 8 MB、
+    隐藏文件拒绝。同名不覆盖——自动追加序号，回给手机的是**实际**路径，
+    任务描述里引用这个名字即可让 agent 拿到文件。
+    """
+    params = params or {}
+    raw = str(params.get("path") or "").strip()
+    data_b64 = str(params.get("data_b64") or "").strip()
+    if not raw:
+        raise WorkspaceError("PATH_REQUIRED", "缺少附件目标路径")
+    if not data_b64:
+        raise WorkspaceError("DATA_REQUIRED", "缺少附件内容")
+
+    import binascii
+    try:
+        payload = base64.b64decode(data_b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise WorkspaceError("DATA_INVALID", "附件内容不是有效的 base64")
+    if not payload:
+        raise WorkspaceError("DATA_INVALID", "附件内容为空")
+    if len(payload) > MAX_PUT_BYTES:
+        raise WorkspaceError(
+            "FILE_TOO_LARGE",
+            f"附件 {len(payload) / 1048576:.1f} MB，超过上传上限 "
+            f"{MAX_PUT_BYTES / 1048576:.1f} MB",
+        )
+
+    target = _resolve(raw)
+    if target.name.startswith("."):
+        raise WorkspaceError("PATH_DENIED", "不写入隐藏文件")
+    ext = _ext_of(target)
+    if ext not in ARTIFACT_EXTS:
+        raise WorkspaceError("EXT_NOT_ALLOWED", f"不支持上传 .{ext or '未知'} 文件")
+
+    # 同名避让：report.md → report (2).md → report (3).md …
+    final = target
+    counter = 2
+    while final.exists():
+        final = target.with_name(f"{target.stem} ({counter}){target.suffix}")
+        counter += 1
+
+    parent = final.parent
+    if not parent.is_dir():
+        raise WorkspaceError("PATH_NO_PARENT", "目标文件夹不存在，请先选好工作区")
+    try:
+        final.write_bytes(payload)
+    except PermissionError:
+        raise WorkspaceError("PATH_DENIED", "没有权限写入这个位置")
+    except OSError:
+        raise WorkspaceError("PATH_UNREADABLE", "附件写入失败")
+
+    row = _file_row(final) or {}
+    return {
+        "ok": True,
+        "path": str(final),
+        "name": final.name,
+        "size": int(row.get("size", len(payload))),
     }
 
 
