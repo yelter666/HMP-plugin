@@ -27,6 +27,10 @@ class ClientFrameTest(unittest.TestCase):
         for method in ("session.list", "client.capabilities", "prompt.submit",
                        "session.events.since", "approval.respond"):
             self.assertTrue(self.policy.inspect_client(req(method)).forward, method)
+        # 提示词增强用一次性模型调用：参数须原样透传，不能被当成未知方法拒掉。
+        # 放行时 frame 为 None（表示「按原帧转发」），不是改写后的新帧。
+        oneshot = req("llm.oneshot", params={"instructions": "改写", "input": "原文"})
+        self.assertTrue(self.policy.inspect_client(oneshot).forward)
         # 删除三步必须带 session_id；桥会在本地先做参数校验再放行。
         for method in ("session.interrupt", "session.close", "session.delete"):
             params = {"session_id": "x", "execution_generation": 0}

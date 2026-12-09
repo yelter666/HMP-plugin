@@ -28,6 +28,9 @@ ALLOWED_METHODS: frozenset[str] = frozenset({
     # 会话读取
     "session.list", "session.resume", "session.detach", "session.events.since",
     "session.info", "session.active_list", "session.most_recent", "session.history",
+    # 提示词增强：一次性模型调用，不建会话、不写历史；走手机的 interactive 授权回退到
+    # legacy handler（llm.oneshot 不在 authority 屏蔽的 session./prompt./message. 命名空间）。
+    "llm.oneshot",
     # 写入（允许触发执行的四条）
     "prompt.submit", "prompt.cancel", "prompt.background", "session.interrupt",
     # 删除会话：interrupt/close 走网关；session.delete 由桥本地代发 REST（见 session_delete.py），
