@@ -43,7 +43,8 @@ def build_router(service: CompanionService):
                                 detail={"code": "NOT_LOCAL",
                                         "message": "管理接口只允许本机访问"})
     @router.get("/status")
-    def status() -> dict[str, Any]:
+    def status(request: Request) -> dict[str, Any]:
+        _ensure_local(request)
         return service.status()
 
     # 请求体一律用 dict，不用 Pydantic 模型：
@@ -127,8 +128,9 @@ def build_router(service: CompanionService):
             raise _wrap(exc) from exc
 
     @router.delete("/pairing")
-    def cancel_pairing(mode: str | None = None) -> dict[str, Any]:
+    def cancel_pairing(request: Request, mode: str | None = None) -> dict[str, Any]:
         """不传 mode = 全清；传 mode 只清那一条通道。"""
+        _ensure_local(request)
         if mode is not None and mode not in ("lan", "tunnel"):
             raise HTTPException(status_code=400, detail={
                 "code": "MODE_UNKNOWN", "message": "mode 只能是 lan 或 tunnel"})
@@ -136,12 +138,16 @@ def build_router(service: CompanionService):
         return {"ok": True, "pairing": None}
 
     @router.get("/devices")
-    def devices() -> dict[str, Any]:
+    def devices(request: Request) -> dict[str, Any]:
+        # 读接口同样要挡：设备名、平台、最近活跃时间与 install_id 都是可识别信息，
+        # 从隧道进来等于把这些直接给公网。
+        _ensure_local(request)
         return {"ok": True, "devices": service.devices(), "limit": service.registry.limit}
 
     @router.get("/sessions")
-    def sessions() -> dict[str, Any]:
+    def sessions(request: Request) -> dict[str, Any]:
         """当前在线的手机连接。面板据此显示「1 台在线」而不是只显示设备条数。"""
+        _ensure_local(request)
         return {"ok": True, "sessions": service.sessions(), "count": len(service.sessions())}
 
     @router.delete("/devices/{device_id}")
@@ -157,7 +163,9 @@ def build_router(service: CompanionService):
         return {"ok": True, "revoked": service.revoke_all()}
 
     @router.get("/diagnostic")
-    def diagnostic() -> dict[str, Any]:
+    def diagnostic(request: Request) -> dict[str, Any]:
+        # 诊断包含地址、版本、计数与脱敏日志尾部：只给本机。
+        _ensure_local(request)
         return service.diagnostic()
 
     return router

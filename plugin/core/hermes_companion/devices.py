@@ -13,6 +13,7 @@ import json
 import os
 import secrets
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -69,10 +70,19 @@ class DeviceRegistry:
         self.path = Path(path)
         self.limit = limit
         self._devices: list[Device] = []
+        # 桥是多线程的（ThreadingHTTPServer）：`register` 的「查 client_id → 追加」
+        # 与 `revoke`/`revoke_all` 的「重建列表」并发时，同一台手机能被登记两次、
+        # 或刚登记的设备被一次并发清空带走。`verify`/`list` 与写入并发还会触发
+        # 「list changed size during iteration」。这里统一用可重入锁串起来。
+        self._lock = threading.RLock()
         self.load()
 
     # ---- 持久化 ----
     def load(self) -> None:
+        with self._lock:
+            self._load_locked()
+
+    def _load_locked(self) -> None:
         if not self.path.exists():
             self._devices = []
             return
@@ -90,6 +100,10 @@ class DeviceRegistry:
         self._devices = [Device(**row) for row in raw.get("devices", []) if isinstance(row, dict)]
 
     def save(self) -> None:
+        with self._lock:
+            self._save_locked()
+
+    def _save_locked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(self.path.parent, 0o700)
@@ -114,24 +128,28 @@ class DeviceRegistry:
 
     # ---- 查询 ----
     def list(self) -> list[Device]:
-        return sorted(self._devices, key=lambda d: d.last_seen_at, reverse=True)
+        with self._lock:
+            return sorted(self._devices, key=lambda d: d.last_seen_at, reverse=True)
 
     def count(self) -> int:
-        return len(self._devices)
+        with self._lock:
+            return len(self._devices)
 
     def revoke(self, device_id: str) -> bool:
-        before = len(self._devices)
-        self._devices = [d for d in self._devices if d.device_id != device_id]
-        if len(self._devices) != before:
-            self.save()
-            return True
-        return False
+        with self._lock:
+            before = len(self._devices)
+            self._devices = [d for d in self._devices if d.device_id != device_id]
+            if len(self._devices) != before:
+                self._save_locked()
+                return True
+            return False
 
     def revoke_all(self) -> int:
-        n = len(self._devices)
-        self._devices = []
-        self.save()
-        return n
+        with self._lock:
+            n = len(self._devices)
+            self._devices = []
+            self._save_locked()
+            return n
 
     # ---- 注册与鉴权 ----
     def register(self, *, name: str, platform: str = "", app_version: str = "",
@@ -146,6 +164,13 @@ class DeviceRegistry:
         刷满。不带 client_id 的旧客户端走原路径（新建），行为向后兼容。
         """
         evicted: list[str] = []
+        with self._lock:
+            return self._register_locked(name=name, platform=platform,
+                                         app_version=app_version, client_id=client_id,
+                                         evicted=evicted)
+
+    def _register_locked(self, *, name: str, platform: str, app_version: str,
+                         client_id: str, evicted: list[str]) -> tuple[Device, str, list[str]]:
         existing: Device | None = None
         if client_id:
             existing = next((d for d in self._devices if d.client_id == client_id), None)
@@ -186,25 +211,29 @@ class DeviceRegistry:
         return device, token, evicted
 
     def verify(self, token: str) -> Device | None:
-        """常量时间比对全部设备（设备数很小，无需索引）。"""
+        """常量时间比对全部设备（设备数很小，无需索引）。
+
+        遍历期间必须持锁：`register`/`revoke` 会重建列表，并发时 `for ... in
+        self._devices` 会抛 `dictionary changed size` 级别的 RuntimeError，
+        表现是「偶尔一次请求 500」。
+        """
         if not token:
             return None
-        matched: Device | None = None
-        digest = None
-        for device in self._devices:
-            candidate = _hash(device.salt, token)
-            if digest is None:
-                digest = candidate
-            if secrets.compare_digest(candidate, device.token_hash):
-                matched = device
-        return matched
+        with self._lock:
+            for device in self._devices:
+                # salt 在重配时会被换掉，比对必须和读取在同一把锁里，
+                # 否则会拿旧 salt 去撞新 hash（合法令牌被误判失效）。
+                if secrets.compare_digest(_hash(device.salt, token), device.token_hash):
+                    return device
+        return None
 
     def touch(self, device_id: str) -> None:
         """更新活跃时间。不每次落盘——高频 touch 会把磁盘写穿，交给 flush 定时。"""
-        for device in self._devices:
-            if device.device_id == device_id:
-                device.last_seen_at = time.time()
-                return
+        with self._lock:
+            for device in self._devices:
+                if device.device_id == device_id:
+                    device.last_seen_at = time.time()
+                    return
 
     def flush(self) -> None:
         self.save()

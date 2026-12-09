@@ -30,7 +30,8 @@ ALLOWED_METHODS: frozenset[str] = frozenset({
     "session.info", "session.active_list", "session.most_recent", "session.history",
     # 写入（允许触发执行的四条）
     "prompt.submit", "prompt.cancel", "prompt.background", "session.interrupt",
-    # 删除会话（桌面端同款 interrupt → close → delete 三步）
+    # 删除会话：interrupt/close 走网关；session.delete 由桥本地代发 REST（见 session_delete.py），
+    # 留在此表仅为让做了参数校验的调用仍判 forward —— 真正拦截发生在 bridge._serve_local。
     "session.close", "session.delete",
     # 建任务所需的只读选单（工作区 / 模型 / 工具集）
     "session.create",
@@ -122,7 +123,16 @@ def _sanitize_create(params: dict[str, Any], *, allow_yolo: bool) -> tuple[dict[
 
     max_turns = params.get("max_turns")
     if max_turns is not None:
-        if isinstance(max_turns, bool) or not isinstance(max_turns, (int, str)):
+        if isinstance(max_turns, bool):
+            raise ArgError("BRIDGE_BAD_ARG", "max_turns 必须是整数")
+        if isinstance(max_turns, str):
+            # 上游对 string 一律判 4001 invalid_params，手机只看到「请求失败」。
+            # 数字串（桌面端确实会传 "12"）转成本地 int；其余当场拒。
+            text = max_turns.strip()
+            if not text.isdigit():
+                raise ArgError("BRIDGE_BAD_ARG", "max_turns 必须是整数")
+            max_turns = int(text)
+        if not isinstance(max_turns, int):
             raise ArgError("BRIDGE_BAD_ARG", "max_turns 必须是整数")
         clean["max_turns"] = max_turns
 
