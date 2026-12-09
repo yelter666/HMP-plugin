@@ -27,6 +27,10 @@ class ClientFrameTest(unittest.TestCase):
         for method in ("session.list", "client.capabilities", "prompt.submit",
                        "session.events.since", "approval.respond"):
             self.assertTrue(self.policy.inspect_client(req(method)).forward, method)
+        # 删除三步必须带 session_id；桥会在本地先做参数校验再放行。
+        for method in ("session.interrupt", "session.close", "session.delete"):
+            params = {"session_id": "x", "execution_generation": 0}
+            self.assertTrue(self.policy.inspect_client(req(method, params=params)).forward, method)
 
     def test_config_write_denied_with_rpc_error(self):
         verdict = self.policy.inspect_client(req("config.write", rid=9, params={"a": 1}))
@@ -126,6 +130,20 @@ class ParamCompatTest(unittest.TestCase):
         for limit in (0, -5, 5000, "60", True):
             self.assertEqual(self._params("session.list", {"limit": limit})["limit"], 60, limit)
         self.assertEqual(self._params("session.list", {"limit": 200})["limit"], 200)
+
+    def test_delete_and_close_only_forward_session_id(self):
+        # 网关的 SessionParams 允许 profile，session.delete 还认 sessions_dir。
+        # 手机端一个都不许带：否则配对设备能把删除指到别的 profile / 目录。
+        for method in ("session.delete", "session.close"):
+            got = self._params(method, {"session_id": "st-42", "profile": "work",
+                                        "sessions_dir": "/tmp/evil", "client": {"name": "x"}})
+            self.assertEqual(got, {"session_id": "st-42"}, method)
+        self.assertEqual(self.stats.snapshot()["scrubbed"], 6)
+
+    def test_delete_without_session_id_denied_locally(self):
+        verdict = self.policy.inspect_client(req("session.delete", params={"profile": "work"}))
+        self.assertEqual(verdict.action, "deny")
+        self.assertEqual(verdict.frame["error"]["data"]["code"], "BRIDGE_BAD_ARG")
 
 
 class ServerFrameTest(unittest.TestCase):

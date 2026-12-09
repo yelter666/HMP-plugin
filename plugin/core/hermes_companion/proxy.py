@@ -30,6 +30,8 @@ ALLOWED_METHODS: frozenset[str] = frozenset({
     "session.info", "session.active_list", "session.most_recent", "session.history",
     # 写入（允许触发执行的四条）
     "prompt.submit", "prompt.cancel", "prompt.background", "session.interrupt",
+    # 删除会话（桌面端同款 interrupt → close → delete 三步）
+    "session.close", "session.delete",
     # 建任务所需的只读选单（工作区 / 模型 / 工具集）
     "session.create",
     "model.options", "projects.list", "projects.get", "projects.tree", "projects.for_cwd",
@@ -64,7 +66,6 @@ _DENY_HINTS: tuple[tuple[str, str], ...] = (
     ("cron.", "定时任务"),
     ("billing.", "账户计费"),
     ("gateway.restart", "重启主机"),
-    ("session.delete", "删除会话"),
     ("session.prune", "清理会话"),
     ("session.archive", "归档会话"),
     ("browser.", "浏览器控制"),
@@ -159,6 +160,17 @@ def _sanitize_interrupt(params: dict[str, Any]) -> tuple[dict[str, Any], list[st
     }, dropped
 
 
+def _sanitize_session_id_only(params: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """`session.close` / `session.delete`：只接受 session_id。
+
+    网关的 `SessionParams` 还允许 `profile`，`session.delete` 另有
+    `sessions_dir` 等参数。手机端必须全部剥掉——否则配对设备可以把删除
+    指到另一个 profile 的会话库。删谁完全由桌面端给的 id 决定。
+    """
+    dropped = [k for k in params if k != "session_id"]
+    return {"session_id": _as_text(params.get("session_id"), "session_id", limit=128)}, dropped
+
+
 # ---- 参数兼容层 ----
 # 网关对不认识的参数不是「忽略」，而是整帧判 4001 invalid_params 并把字段名回在
 # `data.fields` 里。实测（0.23.5，两处都复现过）：
@@ -236,6 +248,8 @@ class Verdict:
 _SANITIZERS: dict[str, str] = {
     "session.create": "_sanitize_create_call",
     "session.interrupt": "_sanitize_interrupt_call",
+    "session.close": "_sanitize_session_id_only_call",
+    "session.delete": "_sanitize_session_id_only_call",
     "session.resume": "_normalize_session_resume_call",
     "session.list": "_normalize_session_list_call",
 }
@@ -349,6 +363,8 @@ class RpcPolicy:
                 clean, dropped = _sanitize_create(params, allow_yolo=self.allow_yolo)
             elif method == "session.interrupt":
                 clean, dropped = _sanitize_interrupt(params)
+            elif method in ("session.close", "session.delete"):
+                clean, dropped = _sanitize_session_id_only(params)
             elif method == "session.resume":
                 clean, dropped = _normalize_session_resume(params)
             else:
