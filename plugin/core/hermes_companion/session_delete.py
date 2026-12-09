@@ -1,0 +1,143 @@
+"""删除会话：桥代发上游 REST DELETE。
+
+为什么需要这一段（实测 Hermes 0.23.5）：
+- 手机连的是 canonical 子协议（`hermes-gateway-v1`，session-authority-v1），
+  上游 authority 路由**没有** `session.delete`：它只在 legacy 路由注册，且被
+  `ws_legacy_fallback._SESSION_NAMESPACES` 有意屏蔽（legacy delete 会删掉 authority
+  仍持有的活会话行）。手机发这个 RPC 永远拿到 `-32601 unknown_method`。
+- 桌面 UI 删除会话走的是 REST `DELETE /api/sessions/{id}`
+  （`web_routers/sessions.py::delete_session_endpoint`），期望 revision/generation 都可省。
+- 所以桥拦下手机的 `session.delete`，用一次性 `native-http` 票据代发同一条 REST，
+  再把结果翻回 JSON-RPC `result`。票据 header 见
+  `dashboard_auth/native_http.py::HEADER = x-hermes-gateway-ticket`。
+
+安全边界：
+- session_id 由手机给出，但只能是它自己配对时桌面里存在的 id；profile 不参与，
+  完全由 grant 的 profile 决定，配对设备删不到别的 profile。
+- 票据一次性、30s 过期，这里每次删除现换一张，用完即弃。
+- http 调用注入，便于在没有网关的单测里断言 URL/header/param。
+"""
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable
+
+HEADER = "x-hermes-gateway-ticket"
+USER_AGENT = "Hermes-Companion/0.1.0"
+
+
+class SessionDeleteError(Exception):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def error_frame(msg_id: Any, code: str, message: str, method: str = "session.delete") -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {
+            "code": -32601,
+            "message": message,
+            "data": {"code": code, "method": method, "source": "hermes-companion-bridge"},
+        },
+    }
+
+
+HttpCall = Callable[[str, str, dict[str, str], bytes | None], tuple[int, Any]]
+MintTicket = Callable[[], str]
+
+
+def delete_url(api_origin: str, session_id: str,
+               request_id: str | None = None,
+               expected_revision: int | None = None) -> str:
+    base = (api_origin or "").rstrip("/")
+    url = f"{base}/api/sessions/{urllib.parse.quote(session_id, safe='')}"
+    # 上游 delete_session_endpoint 的 request_id/expected_revision 是 **query 参数**
+    # （桌面 API 封装也是放 query）。写成 body 会被判 pre-fence 客户端 → 409。
+    query: dict[str, str] = {}
+    if request_id is not None:
+        query["request_id"] = request_id
+    if expected_revision is not None:
+        query["expected_revision"] = str(expected_revision)
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    return url
+
+
+def urllib_call(method: str, url: str, headers: dict[str, str],
+                body: bytes | None) -> tuple[int, Any]:
+    req = urllib.request.Request(url, data=body, method=method,
+                                 headers={"User-Agent": USER_AGENT, **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return resp.status, (json.loads(raw) if raw else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        try:
+            return exc.code, (json.loads(raw) if raw else {})
+        except ValueError:
+            return exc.code, {"detail": raw[:300]}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise SessionDeleteError("GATEWAY_UNREACHABLE", f"删除会话时连不上主机：{exc}") from exc
+
+
+def _detail(api_origin: str, ticket: str, session_id: str,
+            http: HttpCall) -> dict[str, Any]:
+    status, payload = http("GET", delete_url(api_origin, session_id), {HEADER: ticket}, None)
+    body = payload if isinstance(payload, dict) else {}
+    return body if status == 200 else {}
+
+
+def delete_session(api_origin: str, mint_ticket: MintTicket, session_id: str,
+                   *, http: HttpCall = urllib_call,
+                   request_id: str | None = None) -> dict[str, Any]:
+    """删一个会话，返回给手机的 result（含 `deleted` 供客户端确认）。
+
+    上游 `_mutate_session_request` 要求 `request_id + expected_revision` 齐全，否则
+    `409 client_upgrade_required`（把没有围栏写的旧客户端挡在外面）。revision 就是
+    `GET /api/sessions/{id}` 返回的 `runtime_revision`（DB 的 runtime_revision 列）。
+    所以这里先 GET 详情拿 revision，再带 identity 发 DELETE。
+
+    上游 404/not_found 且确实已不存在视为幂等成功（与桌面端一致），避免误报「删不掉」。
+    """
+    if not api_origin:
+        raise SessionDeleteError("GATEWAY_UNAVAILABLE", "网关未就绪，无法删除会话")
+    if not session_id:
+        raise SessionDeleteError("BAD_SESSION_ID", "缺少 session_id")
+
+    # 票据一次性：GET 与 DELETE 各取一张，不能复用。
+    detail = _detail(api_origin, mint_ticket(), session_id, http)
+    revision = detail.get("runtime_revision")
+    if isinstance(revision, bool) or not isinstance(revision, int):
+        # 详情拿不到 revision：可能是已经不存在的会话，交给 DELETE 去判幂等。
+        revision = 0
+    rid = request_id or f"mobile-del-{int(time.time() * 1000)}-{session_id[:12]}"
+
+    status, payload = http(
+        "DELETE",
+        delete_url(api_origin, session_id, request_id=rid, expected_revision=revision),
+        {HEADER: mint_ticket()},
+        None,
+    )
+    body = payload if isinstance(payload, dict) else {}
+    if status in (200, 204):
+        # 上游 return 里带 deleted_ids / archived 等；统一给客户端一个 deleted 键确认。
+        result = dict(body)
+        deleted_ids = body.get("deleted_ids")
+        result.setdefault("deleted", session_id)
+        if deleted_ids is not None:
+            result["deleted_ids"] = deleted_ids
+        return result
+    if status == 404:
+        return {"deleted": session_id, "already_absent": True}
+    detail_text = body.get("detail") or body.get("message") or f"HTTP {status}"
+    if isinstance(detail_text, dict):
+        detail_text = detail_text.get("message") or str(detail_text)
+    raise SessionDeleteError("DELETE_REFUSED", f"主机拒绝了删除：{detail_text}")

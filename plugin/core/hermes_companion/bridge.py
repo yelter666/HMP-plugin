@@ -48,6 +48,7 @@ from .proxy import RpcPolicy, Stats
 from .sessions import LiveSession, SessionHub
 from .tickets import TicketBroker, TicketError
 from . import workspace
+from . import session_delete
 from .uplink import UpstreamLink
 from .wsproto import (
     CLOSE_SERVICE_RESTART,
@@ -479,10 +480,11 @@ class _Handler(BaseHTTPRequestHandler):
     def _serve_local(self, raw: str, conn, state: BridgeState) -> bool:
         """桥自持的方法：本地答完，不问上游。
 
-        现在有三条 —— `workspace.list`（挑工作目录）、`workspace.artifacts`
-        （这一回合产出了哪些文件）、`workspace.read`（打开其中一个看内容）。
-        放这里而不是塞进 ALLOWED_METHODS，是因为它们根本不经过网关：
-        转发过去只会被上游当作未知方法拒掉。
+        workspace 三条（挑目录 / 列产物 / 读文件）走 `_LOCAL_METHODS`；
+        另有一条 `session.delete`：它确实要打到上游，但**不能**走 WS 透传——
+        手机协商的是 canonical 子协议，authority 路由没有 `session.delete`
+        （legacy 同名 handler 被有意屏蔽），转发必然 -32601。桌面 UI 删除走的是
+        REST `DELETE /api/sessions/{id}`，这里用一次性 native-http 票据代发同一条。
 
         返回 True 表示这一帧已经处理完毕（无论成功还是报错），调用方跳过转发。
         非本地方法原样返回 False，交给策略层。
@@ -494,12 +496,16 @@ class _Handler(BaseHTTPRequestHandler):
         if not isinstance(msg, dict):
             return False
         method = msg.get("method")
+        msg_id = msg.get("id")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        if method == "session.delete":
+            return self._serve_session_delete(msg_id, params, conn, state)
+
         handler = _LOCAL_METHODS.get(method)
         if handler is None:
             return False
 
-        msg_id = msg.get("id")
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         try:
             frame = {"jsonrpc": "2.0", "id": msg_id, "result": handler(params)}
         except workspace.WorkspaceError as exc:
@@ -508,6 +514,33 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001 - 读文件失败不该拖垮整条连接
             frame = workspace.error_frame(
                 msg_id, workspace.WorkspaceError("PATH_UNREADABLE", "文件读取失败"), method)
+        conn.send_text(json.dumps(frame, ensure_ascii=False))
+        return True
+
+    def _serve_session_delete(self, msg_id, params: dict[str, Any], conn,
+                              state: BridgeState) -> bool:
+        """用 native-http 票据代发 REST 删除；任何失败都回 JSON-RPC error 而非透传。"""
+        session_id = params.get("session_id")
+        # 与 proxy 的 session-id-only 净化一致：别把 profile / sessions_dir 透给 REST。
+        if not isinstance(session_id, str) or not session_id or len(session_id) > 128:
+            conn.send_text(json.dumps(session_delete.error_frame(
+                msg_id, "BRIDGE_BAD_ARG", "session_id 无效", "session.delete"), ensure_ascii=False))
+            state.stats.inc("denied")
+            return True
+        try:
+            endpoint = state.broker.ensure()
+            result = session_delete.delete_session(
+                endpoint.api_origin,
+                lambda: state.broker.mint_http().value,
+                session_id)
+            frame: dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id, "result": result}
+        except session_delete.SessionDeleteError as exc:
+            frame = session_delete.error_frame(msg_id, exc.code, exc.message, "session.delete")
+            state.stats.inc("denied")
+        except Exception:  # noqa: BLE001 - 取票/网络异常不该拖垮连接
+            frame = session_delete.error_frame(
+                msg_id, "DELETE_FAILED", "删除会话失败，请稍后重试", "session.delete")
+            state.stats.inc("denied")
         conn.send_text(json.dumps(frame, ensure_ascii=False))
         return True
 

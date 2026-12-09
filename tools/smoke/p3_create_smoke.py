@@ -101,9 +101,13 @@ async def drive(port: int, token: str, created: dict) -> None:
         check("session.interrupt 被接受", "result" in stop,
               json.dumps(stop.get("result") or stop.get("error"))[:120])
 
-        denied = await call("session.delete", {"session_id": created["id"]})
-        code = ((denied.get("error") or {}).get("data") or {}).get("code")
-        check("session.delete 仍被桥拒绝", code == "BRIDGE_METHOD_DENIED", str(code))
+        # session.delete 由桥本地代发 REST DELETE（canonical 路由没有这个 RPC）。
+        # 本次是 lazy create（无 submit），sessions 表无行 → REST 404 → 幂等成功。
+        deleted = await call("session.delete", {"session_id": created["id"]})
+        result = deleted.get("result") or {}
+        check("session.delete 走桥本地 REST 成功",
+              "error" not in deleted and result.get("deleted") == created["id"],
+              str(deleted)[:160])
 
 
 async def main() -> int:
