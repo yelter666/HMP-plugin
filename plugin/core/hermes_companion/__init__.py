@@ -5,6 +5,6 @@
 配对、设备、票据、桥逻辑。宿主差异全部收敛到 hosts/ 下的适配器。
 """
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 PROTOCOL_VERSION = 1

@@ -187,7 +187,35 @@ class CloudflaredTunnel:
                                   "cloudflared 未在超时内给出地址，请检查网络或改用局域网")
             self.state = TunnelState(running=True, url=url, kind="quick",
                                      started_at=time.time(), log_tail=tail)
-            return url
+        self._start_drain()
+        return url
+
+    def _start_drain(self) -> None:
+        """启动后台排空线程，持续读走 cloudflared 的日志。
+
+        启动探测循环只读到「就绪」那一行为止；cloudflared 之后还会继续打日志
+        （边缘连接健康检查、重连事件等）。没人排空的话，OS 管道缓冲（64KB）
+        迟早写满，cloudflared 会**阻塞在日志写入上**——隧道看着活着，实际已卡死，
+        移动端的表现就是「时常断线重连」。守护线程滚动 log_tail（复用诊断视图），
+        换到新进程后旧线程随管道 EOF 自然退出。
+        """
+        with self._lock:
+            proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+
+        def drain() -> None:
+            try:
+                for line in iter(proc.stdout.readline, ""):
+                    if self._proc is not proc:
+                        return          # 已被重启/终止：旧管道无需再管
+                    with self._lock:
+                        self.state.log_tail = (
+                            self.state.log_tail + [redact(line.rstrip())])[-_LOG_TAIL:]
+            except (OSError, ValueError):
+                pass                    # 进程终止时管道关闭，属正常退出
+
+        threading.Thread(target=drain, name="hermes-tunnel-drain", daemon=True).start()
 
     def _terminate_proc(self) -> None:
         """只收进程，不动 watchdog 开关。
@@ -316,7 +344,8 @@ class TunnelManager(CloudflaredTunnel):
                 )
             self.state = TunnelState(running=True, url=record.url, kind="named",
                                      started_at=time.time(), log_tail=tail)
-            return record.url
+        self._start_drain()
+        return record.url
 
     # ---- 断线自愈 ----
     def stop(self) -> None:

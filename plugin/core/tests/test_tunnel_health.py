@@ -120,3 +120,60 @@ def test_mark_dead_clears_the_stale_state():
     # 记忆态已经清掉，再判一次也应该还是不可用（幂等）
     assert instance.running is False
     assert tunnel_module.TunnelState().running is False
+
+
+# ---- 日志管道排空（2026-12-10）----
+
+def test_drain_keeps_reading_stdout_after_startup(tmp_path):
+    """启动就绪后必须继续排空 stdout。
+
+    回归背景：_launch_* 只读到「就绪/URL」行为止，之后没人再读管道；
+    cloudflared 持续打日志，64KB 缓冲写满后进程阻塞在日志写入上——
+    隧道看着活着，实际已卡死，移动端表现为「时常断线重连」。
+    """
+    import subprocess
+    import time
+
+    instance = TunnelManager(port=3181, state_dir=Path(tmp_path))
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", "for i in range(5): print(f'edge conn {i}')"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+    )
+    instance._proc = proc
+    try:
+        instance._start_drain()
+        deadline = time.time() + 5
+        while time.time() < deadline and len(instance.state.log_tail) < 5:
+            time.sleep(0.05)
+        assert len(instance.state.log_tail) == 5, "5 行日志必须全部被排空"
+        assert instance.state.log_tail[-1] == "edge conn 4"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def test_drain_stops_after_the_process_is_replaced(tmp_path):
+    """旧进程被顶掉后，旧 drain 线程必须收手，不得污染新状态。"""
+    import subprocess
+    import time
+
+    instance = TunnelManager(port=3181, state_dir=Path(tmp_path))
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c",
+         "import time\nfor i in range(20): print(f'line {i}'); time.sleep(0.1)"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+    )
+    instance._proc = proc
+    try:
+        instance._start_drain()
+        deadline = time.time() + 5
+        while time.time() < deadline and not instance.state.log_tail:
+            time.sleep(0.05)
+        assert instance.state.log_tail, "至少应读到第一行"
+        instance._proc = _FakeProc(alive=True)      # 模拟 watchdog 重拉换人
+        frozen = list(instance.state.log_tail)
+        time.sleep(0.6)                             # 旧进程至少还能再打 3 行
+        assert instance.state.log_tail == frozen, "换人后旧线程不得再写 log_tail"
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
