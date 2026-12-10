@@ -1,8 +1,10 @@
 """session.delete 桥代发 REST 的契约测试（不需要真实网关）。
 
-钉住五件事：
+钉住六件事：
 1. URL = api_origin + /api/sessions/{id}，id 做 URL 编码；
-2. 先 GET 详情拿 runtime_revision，再 DELETE 带 request_id + expected_revision；
+2. 先 GET 详情拿 runtime_revision + runtime_generation，再 DELETE 带
+   request_id + expected_revision + expected_generation（generation 对 delete 必填，
+   缺了上游判 invalid_params——2026-12-10 真机复现后钉住）；
 3. 票据一次性：GET 与 DELETE 各取一张，header 是 x-hermes-gateway-ticket；
 4. 成功/幂等 404/拒绝 的结果映射；
 5. 本地拦截产出的 JSON-RPC error 帧结构。
@@ -44,7 +46,7 @@ class DeleteCallTests(unittest.TestCase):
     def test_success_gets_revision_then_deletes_with_identity(self):
         result = sd.delete_session(
             "http://h", self.mint, "local-abc",
-            http=self.http([(200, {"runtime_revision": 7}),
+            http=self.http([(200, {"runtime_revision": 7, "runtime_generation": 3}),
                             (200, {"ok": True, "deleted_ids": ["local-abc"]})]),
             request_id="rid-fixed")
         self.assertEqual(result["deleted"], "local-abc")
@@ -57,6 +59,8 @@ class DeleteCallTests(unittest.TestCase):
         import urllib.parse
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.calls[1][1]).query)
         self.assertEqual(query["expected_revision"], ["7"])
+        self.assertEqual(query["expected_generation"], ["3"],
+                         "delete 的 expected_generation 必填，缺了上游 400 invalid_params")
         self.assertEqual(query["request_id"], ["rid-fixed"])
         self.assertIsNone(self.calls[1][3], "DELETE 无 body")
 
@@ -67,6 +71,7 @@ class DeleteCallTests(unittest.TestCase):
         import urllib.parse
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.calls[1][1]).query)
         self.assertEqual(query["expected_revision"], ["0"])
+        self.assertEqual(query["expected_generation"], ["0"])
 
     def test_404_is_idempotent_success(self):
         result = sd.delete_session(

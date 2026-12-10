@@ -55,16 +55,25 @@ MintTicket = Callable[[], str]
 
 def delete_url(api_origin: str, session_id: str,
                request_id: str | None = None,
-               expected_revision: int | None = None) -> str:
+               expected_revision: int | None = None,
+               expected_generation: int | None = None) -> str:
     base = (api_origin or "").rstrip("/")
     url = f"{base}/api/sessions/{urllib.parse.quote(session_id, safe='')}"
-    # 上游 delete_session_endpoint 的 request_id/expected_revision 是 **query 参数**
-    # （桌面 API 封装也是放 query）。写成 body 会被判 pre-fence 客户端 → 409。
+    # 上游 delete_session_endpoint 的 request_id/expected_revision/expected_generation
+    # 都是 **query 参数**（桌面 API 封装也是放 query）。写成 body 会被判
+    # pre-fence 客户端 → 409。
+    #
+    # expected_generation 对 delete 是**必填**：上游 mutate 的写前校验
+    # 「expected_generation (required for delete, rewind, reset, branch, model and
+    # compress), all invalid_params」。缺了它，真实会话一律 400 invalid_params
+    # （不存在的 id 反而走 404 幂等短路，所以单测/冒烟都测不出来——2026-12-10 真机复现）。
     query: dict[str, str] = {}
     if request_id is not None:
         query["request_id"] = request_id
     if expected_revision is not None:
         query["expected_revision"] = str(expected_revision)
+    if expected_generation is not None:
+        query["expected_generation"] = str(expected_generation)
     if query:
         url += "?" + urllib.parse.urlencode(query)
     return url
@@ -105,6 +114,11 @@ def delete_session(api_origin: str, mint_ticket: MintTicket, session_id: str,
     `GET /api/sessions/{id}` 返回的 `runtime_revision`（DB 的 runtime_revision 列）。
     所以这里先 GET 详情拿 revision，再带 identity 发 DELETE。
 
+    **`expected_generation` 同样必填**：上游 `SessionRuntimeRepository.mutate` 的写前
+    校验把「expected_generation (required for delete, ...)」缺失判成 `invalid_params`
+    （400）。generation 取同一份详情的 `runtime_generation`；详情拿不到时回退 0，
+    与 revision 的兜底一致——不存在的 id 反正会走 404 幂等短路。
+
     上游 404/not_found 且确实已不存在视为幂等成功（与桌面端一致），避免误报「删不掉」。
     """
     if not api_origin:
@@ -118,11 +132,15 @@ def delete_session(api_origin: str, mint_ticket: MintTicket, session_id: str,
     if isinstance(revision, bool) or not isinstance(revision, int):
         # 详情拿不到 revision：可能是已经不存在的会话，交给 DELETE 去判幂等。
         revision = 0
+    generation = detail.get("runtime_generation")
+    if isinstance(generation, bool) or not isinstance(generation, int):
+        generation = 0
     rid = request_id or f"mobile-del-{int(time.time() * 1000)}-{session_id[:12]}"
 
     status, payload = http(
         "DELETE",
-        delete_url(api_origin, session_id, request_id=rid, expected_revision=revision),
+        delete_url(api_origin, session_id, request_id=rid,
+                   expected_revision=revision, expected_generation=generation),
         {HEADER: mint_ticket()},
         None,
     )

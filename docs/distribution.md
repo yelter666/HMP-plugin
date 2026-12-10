@@ -290,7 +290,8 @@ hermes plugins update hermes-companion
 
 | App（iOS） | 插件 | Hermes | 契约变更 | 说明 |
 |---|---|---|---|---|
-| 1.0.x | **0.2.1** | ≥ 0.23 | 无（纯加固） | 隧道 stdout 由守护线程持续排空（修复 64KB 管道缓冲写满后 cloudflared 阻塞导致的隧道假死）；无新 RPC、无握手变化 |
+| 1.0.x | **0.2.2** | ≥ 0.23 | 无（删除代发补齐上游必填项） | `session.delete` REST 代发补 `expected_generation`：上游 `SessionRuntimeRepository.mutate` 对 delete 必填该项，缺失判 `invalid_params`（此前只有不存在的 id 走 404 幂等短路，测试漏网） |
+| 1.0.x | 0.2.1 | ≥ 0.23 | 无（纯加固） | 隧道 stdout 由守护线程持续排空（修复 64KB 管道缓冲写满后 cloudflared 阻塞导致的隧道假死）；无新 RPC、无握手变化 |
 | 1.0.x | 0.2.0 | ≥ 0.23 | `session.delete` 改走桥 REST 代发（canonical 无此 RPC）；`llm.oneshot` 放行供提示词增强 | 旧桥（≤0.1.9）上删任务报 `unknown method`、增强静默回退本地改写；App 已抬 `PluginVersion.minimum` 拒绝旧桥配对 |
 | 1.0.x | 0.1.9 | ≥ 0.23 | `workspace.mkdir` / `workspace.put` | 新建任务页上传附件、建工作区文件夹 |
 | 1.0.x | 0.1.8 | ≥ 0.23 | 配对码手动出码、TTL 180s、设备去重 | 旧桥不认 `client_id`，会导致同设备重复列表 |
