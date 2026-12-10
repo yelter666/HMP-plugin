@@ -301,6 +301,9 @@ class CompanionService:
             "device_limit": self.registry.limit,
             "tunnel": self.tunnel.snapshot(),
             "degraded": self.degraded_codes(),
+            # 补帧缓冲：留了几台设备、多少帧、还有几次提交没确认开始。
+            # 只有计数——帧内容一个字都不进这里。
+            "replay": self.state.buffers.snapshot(),
         })
         # 配对码由面板手动签发（点「生成配对码」），status 只如实上报现有状态：
         # 被扫掉、过期就让它显示已失效，绝不自动补码——补码等于变相常驻可兑换窗口。
@@ -388,6 +391,7 @@ class CompanionService:
             # 时这一块比任何计数器都直接——能看到断在哪个码、活了多少秒。
             "recent_links": self.state.hub.recent(limit=20),
             "close_stats": self.state.hub.close_stats(),
+            "replay": self.state.buffers.snapshot(),
         }
 
 

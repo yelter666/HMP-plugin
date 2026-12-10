@@ -39,6 +39,16 @@ READY_EVENT = {"jsonrpc": "2.0", "method": "event",
                                       "replay_epoch": "epoch-1"}}}
 
 
+def event_frame(seq: int, text: str, *, kind: str = "message.delta",
+                epoch: str = "epoch-1") -> str:
+    """一条带水位的事件帧：形状与真实网关一致（seq/replay_epoch 在 params 里）。"""
+    return json.dumps({
+        "jsonrpc": "2.0", "method": "event",
+        "params": {"type": kind, "payload": {"text": text},
+                   "seq": seq, "replay_epoch": epoch},
+    }, ensure_ascii=False)
+
+
 class _FakeHost(HostAdapter):
     kind = "test"
 
@@ -72,7 +82,8 @@ class _FakeBroker:
 
 def make_upstream():
     """起一个假网关，返回 (server, records)。"""
-    records = {"received": [], "accepted": 0, "negotiated": "", "closed_with": None}
+    records = {"received": [], "accepted": 0, "negotiated": "", "closed_with": None,
+               "upstream_closed": []}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -121,11 +132,27 @@ def make_upstream():
                         conn.close(CLOSE_SERVICE_RESTART, "host restart")
                         records["closed_with"] = CLOSE_SERVICE_RESTART
                         break
+                    elif method == "prompt.submit":
+                        # 真实网关：先回执，再分段吐正文。第二段刻意延迟——
+                        # 手机在第一段之后断开，桥必须替它把第二段留住，
+                        # 否则用户看到的就是「发送失败，得手动重发」。
+                        conn.send_text(json.dumps({"jsonrpc": "2.0", "id": msg["id"],
+                                                   "result": {"accepted": True}}))
+                        conn.send_text(event_frame(11, "第一段"))
+
+                        def late() -> None:
+                            try:
+                                conn.send_text(event_frame(12, "第一段第二段",
+                                                           kind="message.complete"))
+                            except Exception:  # noqa: BLE001 - 测试里发不出去就算了
+                                pass
+
+                        threading.Timer(0.4, late).start()
                     elif "id" in msg:
                         conn.send_text(json.dumps({"jsonrpc": "2.0", "id": msg["id"],
                                                    "result": {"ok": True}}))
-            except (WSClosed, OSError):
-                pass
+            except (WSClosed, OSError) as exc:
+                records["upstream_closed"].append(getattr(exc, "code", 0))
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
@@ -142,6 +169,8 @@ class WsBridgeTest(unittest.TestCase):
         self.registry = DeviceRegistry(Path(self.tmp.name) / "devices.json", limit=2)
         self.state = BridgeState(_FakeHost(Path(self.tmp.name)), self.registry, self.broker)
         self.state.public_addr = "http://127.0.0.1:3181"
+        # 宽限期压到 1 秒：默认 60 秒，一条用例就等到天荒地老。
+        self.state.grace_seconds = 1.0
         self.server = BridgeServer(self.state, bind="127.0.0.1", port=0)
         self.server.start()
         self.base_ws = f"ws://127.0.0.1:{self.server.port}/ws"
@@ -353,6 +382,100 @@ class WsBridgeTest(unittest.TestCase):
         _, token = self._pair()
         conn = self._connect(token, via_protocol=True)
         self.assertEqual(self._recv_json(conn)["params"]["type"], "gateway.ready")
+
+    # ---- 断线补帧 ----
+    def _submit_and_drop(self, conn, *, text: str = "跑一下", submission_id: str = "u1") -> None:
+        """发一次 prompt.submit，收到回执与第一段后就断开——模拟在途断线。"""
+        conn.send_text(json.dumps({
+            "jsonrpc": "2.0", "id": 21, "method": "prompt.submit",
+            "params": {"session_id": "s1", "text": text, "submission_id": submission_id}}))
+        self.assertEqual(self._recv_json(conn)["id"], 21)
+        self.assertEqual(self._recv_json(conn)["params"]["seq"], 11)
+        conn.dispose()
+        self.conns.remove(conn)
+
+    def _seqs(self, device_id: str) -> list[int]:
+        """缓冲里已存的事件水位——给「等上游把这一轮吐完」当条件用。"""
+        return [frame["params"]["seq"] for frame in
+                self.state.buffers.replay(device_id, after_seq=0)["frames"]]
+
+    def _replay(self, conn, *, epoch: str = "epoch-1", after: int = 11) -> dict:
+        conn.send_text(json.dumps({
+            "jsonrpc": "2.0", "id": 22, "method": "stream.replay",
+            "params": {"session_id": "s1", "last_sequence": after,
+                       "replay_epoch": epoch}}))
+        reply = self._recv_json(conn)
+        self.assertEqual(reply["id"], 22)
+        return reply["result"]
+
+    def test_replay_returns_the_tail_the_phone_missed(self):
+        """在途断线：桥不关上游、继续排空，手机回来拿到漏掉的最后一帧。"""
+        device_id, token = self._pair()
+        conn = self._connect(token)
+        self._recv_json(conn)  # ready
+        self._submit_and_drop(conn)
+
+        self.assertTrue(self._wait_for(lambda: self._seqs(device_id) == [11, 12]),
+                        "断线后上游的后续帧没有落进缓冲")
+        # 「桥没在断线那一刻关掉上游」由上面这一条本身证明：关了上游，假网关的
+        # 第二段 `send_text` 会直接抛，seq 12 根本不会出现在缓冲里。
+
+        conn = self._connect(token)
+        self._recv_json(conn)  # 新链路自己的 ready
+        result = self._replay(conn)
+        self.assertTrue(result["epoch_match"])
+        self.assertEqual([frame["params"]["seq"] for frame in result["frames"]], [12])
+        self.assertEqual(result["frames"][0]["params"]["type"], "message.complete")
+        self.assertEqual(result["pending"], [], "这一轮已收尾，在途提交该结清了")
+        self.assertFalse(result["has_more"])
+        self.assertFalse(any(m.get("method") == "stream.replay"
+                             for m in self.records["received"]),
+                         "补帧是桥自持方法，一个字节都不上行")
+
+        # 收尾后宽限期立刻结束：旧上游应该被关掉，而不是白占 60 秒。
+        self.assertTrue(self._wait_for(lambda: bool(self.records["upstream_closed"])),
+                        "这一轮跑完之后旧上游没有收工")
+
+        # 水位对不上就不给帧：客户端据此走全量重建，而不是拿半段增量当全部。
+        stale = self._replay(conn, epoch="epoch-0")
+        self.assertFalse(stale["epoch_match"])
+        self.assertEqual(stale["frames"], [])
+
+    def test_replay_never_leaks_another_device_frames(self):
+        """补帧按设备分区：A 的流不能出现在 B 的 replay 里。"""
+        device_a, token_a = self._pair()
+        _, token_b, _ = self.registry.register(name="iPad")
+
+        conn_a = self._connect(token_a)
+        self._recv_json(conn_a)
+        self._submit_and_drop(conn_a)
+        self.assertTrue(self._wait_for(lambda: self._seqs(device_a) == [11, 12]),
+                        "A 的后续帧没有落进缓冲")
+
+        conn_b = self._connect(token_b)
+        self._recv_json(conn_b)
+        result = self._replay(conn_b, after=0)
+        self.assertEqual(result["frames"], [], "别的设备的帧一帧都不该借出去")
+        self.assertIsNone(result["from"])
+
+    def test_replay_reports_pending_submit_before_it_starts(self):
+        """没等到任何事件帧：桥如实说「这次提交还没确认开始」。"""
+        _, token = self._pair()
+        conn = self._connect(token)
+        self._recv_json(conn)
+        # 只交给上游、不等它吐事件就断：pending 应该还没 started。
+        conn.send_text(json.dumps({
+            "jsonrpc": "2.0", "id": 21, "method": "prompt.submit",
+            "params": {"session_id": "s1", "text": "还在排队", "submission_id": "u9"}}))
+        conn.dispose()
+        self.conns.remove(conn)
+
+        conn = self._connect(token)
+        self._recv_json(conn)
+        result = self._replay(conn, after=0)
+        self.assertEqual([p["submission_id"] for p in result["pending"]], ["u9"])
+        self.assertIn("grace_s", result)
+        self.assertGreater(result["grace_s"], 0)
 
     def test_upstream_unavailable_is_503_before_upgrade(self):
         self.broker.fail = True

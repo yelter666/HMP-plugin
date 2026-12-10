@@ -29,7 +29,7 @@ iPhone / iPad ──dt_ 设备令牌（LAN / 隧道）──► 桥（0.0.0.0:31
 | 目录 | 内容 |
 |---|---|
 | `plugin/core/hermes_companion/` | 宿主无关核心：配对 / 设备 / 票据 / 桥 / WS 透传 / 建任务策略 / 隧道 / 双宿主适配器 |
-| `plugin/core/tests/` | 295 项单测 + 5 跳过（`python -m pytest`） |
+| `plugin/core/tests/` | 314 项单测 + 5 跳过（`python -m pytest`） |
 | `plugin/plugin.yaml` | 插件清单（`kind: standalone`，`requires_hermes >= 0.23`） |
 | `plugin/desktop/plugin.js` | 渲染进程半：侧栏导航「Hermes移动伴侣」+ 面板 UI，纯 ESM |
 | `plugin/dashboard/plugin_api.py` | 面板后端薄壳：同进程内起桥、出码、取设备列表 |
@@ -95,7 +95,7 @@ HERMES_HOME=/path/to/home bash scripts/install-plugin.sh   # 装到指定 HERMES
 
 ```bash
 cd plugin/core
-python -m pytest          # 295 passed, 5 skipped
+python -m pytest          # 314 passed, 5 skipped
 node ../services/tunnel-enroll-hermes/test/enroll-worker.mjs   # 28 通过（零网络）
 ```
 

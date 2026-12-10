@@ -23,10 +23,17 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from . import PROTOCOL_VERSION, __version__
+from .buffers import (
+    REPLAY_MAX,
+    DeviceBuffers,
+    parse_submit,
+)
 from .constants import (
     BRIDGE_BIND_HOST,
     BRIDGE_PORT_BASE,
     BRIDGE_PORT_SPAN,
+    PROMPT_GRACE_POLL_SECONDS,
+    PROMPT_GRACE_SECONDS,
     WS_CLOSE_CLIENT_TIMEOUT,
     WS_CLOSE_DEVICE_REVOKED,
     WS_CLOSE_POLICY,
@@ -134,6 +141,12 @@ class BridgeState:
         self.pool = PairingPool()
         self.hub = SessionHub()
         self.stats = Stats()
+        # 断线补帧缓冲（按设备分区、有界、只在内存）。桥先记账再发帧：
+        # 手机断在「上游已发、还没送到」的那一瞬间，这一帧才不会凭空消失。
+        self.buffers = DeviceBuffers()
+        # 在途提交的宽限期。写成实例字段而不是直接读常量：单测要把它压到毫秒级，
+        # 否则一条用例就要等 60 秒。
+        self.grace_seconds = PROMPT_GRACE_SECONDS
         self.ws_enabled = True
         self.mode = mode
         # 手机端「完全放行」档位默认关闭：误触一次等于关掉全部审批
@@ -488,10 +501,11 @@ class _Handler(BaseHTTPRequestHandler):
             link.shutdown()
             state.maybe_flush()
 
-    def _serve_local(self, raw: str, conn, state: BridgeState) -> bool:
+    def _serve_local(self, raw: str, conn, session: LiveSession, state: BridgeState) -> bool:
         """桥自持的方法：本地答完，不问上游。
 
         workspace 三条（挑目录 / 列产物 / 读文件）走 `_LOCAL_METHODS`；
+        `stream.replay` 返回本设备断线期间桥替它留住的帧；
         另有一条 `session.delete`：它确实要打到上游，但**不能**走 WS 透传——
         手机协商的是 canonical 子协议，authority 路由没有 `session.delete`
         （legacy 同名 handler 被有意屏蔽），转发必然 -32601。桌面 UI 删除走的是
@@ -510,6 +524,9 @@ class _Handler(BaseHTTPRequestHandler):
         msg_id = msg.get("id")
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
+        if method == "stream.replay":
+            return self._serve_stream_replay(msg_id, params, conn, session, state)
+
         if method == "session.delete":
             return self._serve_session_delete(msg_id, params, conn, state)
 
@@ -526,6 +543,34 @@ class _Handler(BaseHTTPRequestHandler):
             frame = workspace.error_frame(
                 msg_id, workspace.WorkspaceError("PATH_UNREADABLE", "文件读取失败"), method)
         conn.send_text(json.dumps(frame, ensure_ascii=False))
+        return True
+
+    def _serve_stream_replay(self, msg_id, params: dict[str, Any], conn,
+                             session: LiveSession, state: BridgeState) -> bool:
+        """把本设备断线期间桥留住的帧回给手机。
+
+        参数与上游 `session.events.since` 同名同义（`last_sequence` / `replay_epoch`），
+        客户端已有的水位直接拿来用，不必多维护一套游标。
+
+        只回**本设备**分区里的帧：缓冲表按 device_id 隔离，这里不接受任何
+        「指定设备」参数，避免配对设备互相读对方的数据流。
+        """
+        epoch = params.get("replay_epoch")
+        epoch = epoch if isinstance(epoch, str) else ""
+        after = params.get("last_sequence")
+        if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+            after = 0
+        limit = params.get("limit")
+        limit = limit if isinstance(limit, int) and not isinstance(limit, bool) else REPLAY_MAX
+
+        result = state.buffers.replay(session.device_id, epoch=epoch,
+                                      after_seq=after, limit=limit)
+        session_id = params.get("session_id")
+        result["session_id"] = session_id if isinstance(session_id, str) else ""
+        result["grace_s"] = state.grace_seconds if state.buffers.has_pending(
+            session.device_id) else 0
+        conn.send_text(json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": result},
+                                  ensure_ascii=False))
         return True
 
     def _serve_session_delete(self, msg_id, params: dict[str, Any], conn,
@@ -556,10 +601,20 @@ class _Handler(BaseHTTPRequestHandler):
         return True
 
     def _pump(self, link: UpstreamLink, conn, session: LiveSession) -> None:
-        """双向透传。宿主→手机在子线程，手机→宿主留在本线程。"""
+        """双向透传。宿主→手机在子线程，手机→宿主留在本线程。
+
+        与「薄透传」的两处偏离，都是为了让断线不丢东西：
+        1. 上游帧**先记进补帧缓冲再发给手机**——连同这一行的原子性一起，
+           保证「上游发了、手机没收到」的那个瞬间有据可查；
+        2. 手机断开时若有在途提交，上游不立刻关：留 `grace_seconds` 让这一轮
+           跑完（关掉等于告诉网关「客户端没了」，用户看到的就是发送失败）。
+        """
         state = self.state
+        device_id = session.device_id
         policy = RpcPolicy(state.stats, allow_yolo=state.allow_yolo)
         stop = threading.Event()
+        # 手机侧已断、但上游还在替它跑：只收不发，帧全部落进缓冲。
+        detached = threading.Event()
 
         def upstream_to_phone() -> None:
             code, reason = WS_CLOSE_UPSTREAM_CLOSED, "上游连接结束"
@@ -568,9 +623,20 @@ class _Handler(BaseHTTPRequestHandler):
                     kind, data = link.recv_message()
                     if kind != "text":
                         continue                      # 手机侧只消费文本 JSON
-                    if policy.inspect_server(data).forward:
+                    if not policy.inspect_server(data).forward:
+                        continue
+                    state.buffers.record(device_id, data)
+                    if detached.is_set():
+                        continue                      # 手机不在：留住就行
+                    try:
                         conn.send_text(data)
                         session.frames_out += 1
+                    except (WSClosed, WSError, OSError):
+                        # 发送失败就是手机那头断了。没有在途提交时照旧收工；
+                        # 有的话留在这里继续排空，否则这一轮的尾巴直接没了。
+                        if not state.buffers.has_pending(device_id):
+                            raise
+                        detached.set()
             except WSClosed as exc:
                 reason = f"上游关闭 {exc.code} {exc.reason}".strip()
                 # 1012 = 宿主重启：原样透传，手机据此清游标重建，而不是退避重试
@@ -605,12 +671,21 @@ class _Handler(BaseHTTPRequestHandler):
 
         try:
             while not stop.is_set():
+                if detached.is_set():
+                    # 手机已断、上游还在跑：本线程不再读手机，交给 worker 排空。
+                    # 等宽限期到或这一轮结束（worker 关上游 → stop）。
+                    self._wait_grace(session, stop)
+                    break
                 kind, data = conn.recv_message()
                 if kind != "text":
                     continue
-                if self._serve_local(data, conn, state):
+                if self._serve_local(data, conn, session, state):
                     session.frames_in += 1
                     continue
+                submit = parse_submit(data)
+                if submit is not None:
+                    # 记账要早于转发：上游可能同一帧就吐了第一个事件。
+                    state.buffers.note_submit(device_id, submit[0], submit[1])
                 verdict = policy.inspect_client(data)
                 if verdict.forward:
                     link.send_text(verdict.outbound or data)
@@ -620,6 +695,8 @@ class _Handler(BaseHTTPRequestHandler):
         except WSClosed as exc:
             # 手机主动断开，或桥自己（撤销/心跳）已关：通知上游收工
             reason = "设备已撤销" if exc.code == WS_CLOSE_DEVICE_REVOKED else "客户端关闭"
+            if exc.code != WS_CLOSE_DEVICE_REVOKED and state.buffers.has_pending(device_id):
+                self._wait_grace(session, stop)
             link.close(1000, reason)
         except WSError as exc:
             session.close(WS_CLOSE_POLICY, exc.reason[:100])
@@ -631,6 +708,19 @@ class _Handler(BaseHTTPRequestHandler):
             link.shutdown()
             worker.join(timeout=2)
             heartbeat.join(timeout=1)
+
+    def _wait_grace(self, session: LiveSession, stop: threading.Event) -> None:
+        """等这一轮跑完（或宽限期到）。**不关上游**——关掉等于中止任务。
+
+        宽度由 `state.grace_seconds` 决定（单测里压到百毫秒级）。循环而不是
+        一次性 sleep：这一轮的最后一个事件到了就能立刻收工，不必空等满。
+        """
+        deadline = time.time() + self.state.grace_seconds
+        while time.time() < deadline and not stop.is_set():
+            if not self.state.buffers.has_pending(session.device_id):
+                break
+            time.sleep(max(0.01, PROMPT_GRACE_POLL_SECONDS))
+
 
 
 class _BridgeHTTPServer(ThreadingHTTPServer):

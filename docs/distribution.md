@@ -1,8 +1,9 @@
 # Hermes移动伴侣 —— 插件分发与升级方案
 
 > 定稿日期：2026-12-08 ｜ 基线版本：插件 0.1.9 / App 1.0 ｜ 依据：本机 Hermes `0.23.2` 实测
-> 更新：2026-12-10 —— 插件 0.2.3（`session.delete` 经 REST 代发并补齐 `expected_generation`、
-> `llm.oneshot` 放行、隧道 stdout 排空、诊断新增降级码与断线现场），兼容矩阵见第 6 节。
+> 更新：2026-12-10 —— 插件 0.2.4（新增桥侧 `stream.replay` 补帧、在途提交宽限期
+> `PROMPT_GRACE_SECONDS`；此前的 0.2.3 含 REST 删除补齐 `expected_generation`、
+> `llm.oneshot` 放行、隧道 stdout 排空、诊断降级码与断线现场），兼容矩阵见第 6 节。
 >
 > 本文所有结论都来自**实测**（`hermes plugins --help` / `validate` / `plugin_catalog.py` /
 > `plugins_updates.py` / `plugin-catalog/README.md`），不是推测。凡未实测的都标了「待验证」。
@@ -290,7 +291,8 @@ hermes plugins update hermes-companion
 
 | App（iOS） | 插件 | Hermes | 契约变更 | 说明 |
 |---|---|---|---|---|
-| 1.0.x | **0.2.3** | ≥ 0.23 | 无（诊断增强，向后兼容） | `/health` 新增可选的 `degraded`（主机自报的降级码）与 `/status`/诊断里的 `recent_links`、`close_stats`；旧 App 忽略新字段即可，无需重新配对 |
+| 1.0.x | **0.2.4** | ≥ 0.23 | 无（新增可选 `stream.replay`，向后兼容） | 桥为每台设备留最近 240 帧 / 512 KB / 5 分钟（`buffers.py`），重连后手机用 `stream.replay`（参数同上游 `events.since`：`last_sequence` + `replay_epoch`）取回漏掉的增量；有在途 `prompt.submit` 时手机断开不再立刻关上游（宽限期 60s），避免网关把「客户端消失」当中止。旧 App 不调新方法即可，无需重新配对；旧桥不回该方法，App 静默回退 `events.since` |
+| 1.0.x | 0.2.3 | ≥ 0.23 | 无（诊断增强，向后兼容） | `/health` 新增可选的 `degraded`（主机自报的降级码）与 `/status`/诊断里的 `recent_links`、`close_stats`；旧 App 忽略新字段即可，无需重新配对 |
 | 1.0.x | 0.2.2 | ≥ 0.23 | 无（删除代发补齐上游必填项） | `session.delete` REST 代发补 `expected_generation`：上游 `SessionRuntimeRepository.mutate` 对 delete 必填该项，缺失判 `invalid_params`（此前只有不存在的 id 走 404 幂等短路，测试漏网） |
 | 1.0.x | 0.2.1 | ≥ 0.23 | 无（纯加固） | 隧道 stdout 由守护线程持续排空（修复 64KB 管道缓冲写满后 cloudflared 阻塞导致的隧道假死）；无新 RPC、无握手变化 |
 | 1.0.x | 0.2.0 | ≥ 0.23 | `session.delete` 改走桥 REST 代发（canonical 无此 RPC）；`llm.oneshot` 放行供提示词增强 | 旧桥（≤0.1.9）上删任务报 `unknown method`、增强静默回退本地改写；App 已抬 `PluginVersion.minimum` 拒绝旧桥配对 |

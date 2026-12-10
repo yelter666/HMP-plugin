@@ -3,7 +3,7 @@
   "label": "Hermes移动伴侣",
   "description": "扫码把 iPhone/iPad 连到本机 Hermes（局域网或隧道）",
   "icon": "device-mobile",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "tab": {
     "path": "/companion",
     "position": "after:skills",

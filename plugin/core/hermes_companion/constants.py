@@ -43,6 +43,16 @@ WS_CLOSE_UPSTREAM_CLOSED = 4500    # 网关断开 → 可重连
 WS_CLOSE_UPSTREAM_UNAVAILABLE = 4503  # 网关不可用 → 可重试
 WS_CLOSE_CLIENT_TIMEOUT = 4501     # 手机心跳超时 → 可重连
 
+# ---- 断线补帧 ----
+# 手机断开时若还有在途提交，上游不能立刻断开：网关会把「客户端消失」当成
+# 中止信号，用户看到的就是「发送失败，得手动重发」。留一段宽限期，让这一轮
+# 跑完，帧全部落进补帧缓冲；手机几秒内回来就能用 stream.replay 取回。
+# 60s 覆盖的是「切网/隧道抖动后重连」的常见场景，不是长任务——长任务就算
+# 上游继续跑，手机回来还有 events.since 可用。
+PROMPT_GRACE_SECONDS = 60.0
+# 宽限期内多久检查一次「这一轮是不是已经跑完」。
+PROMPT_GRACE_POLL_SECONDS = 0.2
+
 # ---- 隧道 ----
 TUNNEL_PROVIDER = "cloudflared"
 TUNNEL_START_TIMEOUT = 25
