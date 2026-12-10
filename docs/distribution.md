@@ -1,6 +1,8 @@
 # Hermes移动伴侣 —— 插件分发与升级方案
 
 > 定稿日期：2026-12-08 ｜ 基线版本：插件 0.1.9 / App 1.0 ｜ 依据：本机 Hermes `0.23.2` 实测
+> 更新：2026-12-10 —— 插件 0.2.0（桥契约新增：`session.delete` 经 REST 代发、`llm.oneshot` 放行），
+> 兼容矩阵见第 6 节。
 >
 > 本文所有结论都来自**实测**（`hermes plugins --help` / `validate` / `plugin_catalog.py` /
 > `plugins_updates.py` / `plugin-catalog/README.md`），不是推测。凡未实测的都标了「待验证」。
@@ -288,6 +290,7 @@ hermes plugins update hermes-companion
 
 | App（iOS） | 插件 | Hermes | 契约变更 | 说明 |
 |---|---|---|---|---|
+| 1.0.x | **0.2.0** | ≥ 0.23 | `session.delete` 改走桥 REST 代发（canonical 无此 RPC）；`llm.oneshot` 放行供提示词增强 | 旧桥（≤0.1.9）上删任务报 `unknown method`、增强静默回退本地改写；App 已抬 `PluginVersion.minimum` 拒绝旧桥配对 |
 | 1.0.x | 0.1.9 | ≥ 0.23 | `workspace.mkdir` / `workspace.put` | 新建任务页上传附件、建工作区文件夹 |
 | 1.0.x | 0.1.8 | ≥ 0.23 | 配对码手动出码、TTL 180s、设备去重 | 旧桥不认 `client_id`，会导致同设备重复列表 |
 | 0.9.x | ≤ 0.1.7 | ≥ 0.23 | 自动出码、TTL 300s | **不兼容**：新 App 期望手动出码，旧桥会自动弹码 |
