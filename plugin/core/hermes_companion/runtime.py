@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, degraded
 from .bridge import BridgeServer, BridgeState
 from .constants import AUTO_RESUME_ENV, BRIDGE_PORT_BASE, devices_path, state_dir
 from .devices import DeviceRegistry
@@ -51,6 +51,9 @@ class CompanionService:
         self._home = home
         self._port_file = state_dir(home) / "bridge.json"
         self.tunnel = TunnelManager(0, state_dir(home))
+        # 桥的 /health 要能回答「主机哪几项能力在缩水」：取值口在 service 这层，
+        # 因为只有它同时看得见隧道与上游端点。
+        self.state.degraded_provider = self.degraded_codes
 
     # ---- 单机单桥 ----
     def _alive_bridge(self) -> dict[str, Any] | None:
@@ -297,6 +300,7 @@ class CompanionService:
             "lifecycle": self.host.lifecycle(),
             "device_limit": self.registry.limit,
             "tunnel": self.tunnel.snapshot(),
+            "degraded": self.degraded_codes(),
         })
         # 配对码由面板手动签发（点「生成配对码」），status 只如实上报现有状态：
         # 被扫掉、过期就让它显示已失效，绝不自动补码——补码等于变相常驻可兑换窗口。
@@ -342,6 +346,28 @@ class CompanionService:
         return self.state.revoke_all()
 
     # ---- 诊断 ----
+    def degraded_codes(self) -> list[str]:
+        """当前「带着残缺运行」的能力，按短码给出。
+
+        两类来源合并：运行期事件记进 `degraded` 账本（note/clear），以及
+        每次读取时按现状推算的（隧道没起来、上游不是 canonical）。后者不
+        记账——它是可恢复的瞬时状态，重启或隧道恢复后就该自动消失，不该
+        留一条永远擦不掉的记录。
+        """
+        codes = set(degraded.current())
+        try:
+            endpoint = self.broker.endpoint
+            # 端点空白 = 取票进程还没被拉起（broker 懒启动，重启后要等第一次
+            # WS/配对才 spawn）。这时说「缺会话权威」是误报：我们根本还没问过
+            # 上游。只有真拿到 api_origin 却不是 canonical，才算真的缺。
+            if endpoint.api_origin and not endpoint.is_canonical:
+                codes.add(degraded.AUTHORITY_MISSING)
+        except Exception:  # noqa: BLE001 - 读端点失败不该让整份诊断崩掉
+            pass
+        if self.state.mode == "tunnel" and not self.tunnel.running:
+            codes.add(degraded.TUNNEL_UNAVAILABLE)
+        return sorted(codes)
+
     def diagnostic(self) -> dict[str, Any]:
         """给「复制诊断信息」按钮用。刻意不含：令牌、票据、本地路径、prompt 正文。"""
         return {
@@ -354,9 +380,14 @@ class CompanionService:
             "tunnel": {k: v for k, v in self.tunnel.snapshot().items() if k != "log_tail"},
             "capabilities": self.broker.endpoint.capabilities,
             "authority_epoch": self.broker.endpoint.authority_epoch,
+            "degraded": self.degraded_codes(),
             "devices": self.registry.count(),
             "sessions": self.state.hub.count(),
             "ws": self.state.stats.snapshot(),
+            # 断线现场：最近结束的连接 + 按关闭码的分布。排查「老是断线」
+            # 时这一块比任何计数器都直接——能看到断在哪个码、活了多少秒。
+            "recent_links": self.state.hub.recent(limit=20),
+            "close_stats": self.state.hub.close_stats(),
         }
 
 

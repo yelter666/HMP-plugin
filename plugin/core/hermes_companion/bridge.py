@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from . import PROTOCOL_VERSION, __version__
@@ -147,13 +147,16 @@ class BridgeState:
         self.started_at = time.time()
         self.lock = threading.RLock()
         self._last_flush = time.time()
+        # 降级码的取值口。桥自己不知道隧道/上游的状态，由 CompanionService
+        # 注入；未注入时（单测直接构造 BridgeState）不影响 health 的其余字段。
+        self.degraded_provider: Callable[[], list[str]] | None = None
 
     @property
     def install_id(self) -> str:
         return self.host.install_id()
 
     def health(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
             "service": "hermes-companion-bridge",
             "version": __version__,
@@ -169,6 +172,14 @@ class BridgeState:
             "ws": self.stats.snapshot(),
             "uptime": int(time.time() - self.started_at),
         }
+        # 降级码随 /health 一起下发：手机连上第一件事就是打这个接口拿插件版本，
+        # 顺手就能知道「主机那边有哪几项能力在缩水」，不用再多一个往返。
+        if self.degraded_provider is not None:
+            try:
+                payload["degraded"] = self.degraded_provider()
+            except Exception:  # noqa: BLE001 - 诊断字段失败不该让探活变失败
+                payload["degraded"] = []
+        return payload
 
     # ---- 设备撤销：HTTP 与 WS 都要立刻失效 ----
     def revoke_device(self, device_id: str) -> bool:
@@ -570,8 +581,9 @@ class _Handler(BaseHTTPRequestHandler):
                 code, reason = WS_CLOSE_UPSTREAM_CLOSED, f"上游 IO 错误：{exc}"
             finally:
                 stop.set()
-                conn.close(code, reason[:100])
-                conn.shutdown()
+                # 走 session.close 而不是 conn.close：只有这条漏斗会把
+                # 「谁断的、什么码、活多久」记进诊断表（sessions.py）。
+                session.close(code, reason[:100])
 
         def keepalive() -> None:
             while not stop.wait(WS_KEEPALIVE_SECONDS):
@@ -579,8 +591,7 @@ class _Handler(BaseHTTPRequestHandler):
                     return
                 if time.time() - conn.last_pong_at > WS_PING_TIMEOUT_SECONDS:
                     # 手机侧已失联（120s 无 pong）：主动收尸，避免线程堆积
-                    conn.close(WS_CLOSE_CLIENT_TIMEOUT, "心跳超时")
-                    conn.shutdown()
+                    session.close(WS_CLOSE_CLIENT_TIMEOUT, "心跳超时")
                     return
                 try:
                     conn.ping(b"hc")
@@ -611,7 +622,7 @@ class _Handler(BaseHTTPRequestHandler):
             reason = "设备已撤销" if exc.code == WS_CLOSE_DEVICE_REVOKED else "客户端关闭"
             link.close(1000, reason)
         except WSError as exc:
-            conn.close(WS_CLOSE_POLICY, exc.reason[:100])
+            session.close(WS_CLOSE_POLICY, exc.reason[:100])
             link.close(1000, "策略关闭")
         except (OSError, ValueError):
             link.close(1000, "客户端 IO 断开")
