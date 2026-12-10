@@ -13,7 +13,7 @@
 # 合入后 docs 构建会把目录发布成 live JSON，用户无需升级 Hermes 即可搜到。
 name: hermes-companion
 repo: https://github.com/yelter666/HMP-plugin
-sha: 7f8bd21758bdf6a19b08a0b99a423262aa112a2a
+sha: fe9cf8e9585b88dfa4ca54a9d9b5bfa53024df19
 subdir: plugin
 description: Pair an iPhone or iPad with this Hermes host over LAN or tunnel; scan a QR code and run sessions from the phone.
 maintainer: yelter666
@@ -21,7 +21,7 @@ tier: community
 category: desktop
 requires_hermes: ">=0.23"
 title: "Hermes移动伴侣"
-version: "0.1.9"
+version: "0.2.0"
 readme: true
 platforms: [macos, linux, windows]
 image: ""
