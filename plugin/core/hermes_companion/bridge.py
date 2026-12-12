@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import PROTOCOL_VERSION, __version__
 from .buffers import (
@@ -369,7 +369,58 @@ class _Handler(BaseHTTPRequestHandler):
             self._handle_ws()
             return
 
+        if path == "/v1/artifact":
+            self._serve_artifact()
+            return
+
         self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"未知路径 {path}")
+
+    def _serve_artifact(self) -> None:
+        """HTTP 下载产物原始字节，绕开 WS 的 8 MiB 单帧上限。
+
+        `workspace.read` 把整份文件 base64 塞进单个 WS 文本帧，大字版 PDF
+        超限后连接被掐断，手机端只看到「连接已关闭」。这条 HTTP 通道走设备
+        令牌鉴权 + workspace 原有的路径白名单校验，直接回原始字节，不受帧限制。
+        只回 `X-*` 元信息头，不进 JSON 包装。
+        """
+        if self._require_device() is None:
+            return
+        query = parse_qs(urlsplit(self.path).query)
+        raw = query.get("path", [""])[0]
+        # parse_qs 已做一次百分号解码；再 unquote 一次兼容手机侧主动编码的路径。
+        path_value = unquote(raw)
+        try:
+            encoding, payload, meta = workspace.read_raw({"path": path_value})
+        except workspace.WorkspaceError as exc:
+            status = HTTPStatus.BAD_REQUEST if exc.code in (
+                "PATH_REQUIRED", "PATH_NOT_ABSOLUTE", "EXT_NOT_ALLOWED", "FILE_TOO_LARGE"
+            ) else HTTPStatus.FORBIDDEN
+            self._error(status, exc.code, exc.message)
+            return
+
+        mime = {
+            "pdf": "application/pdf",
+            "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+            "gif": "image/gif", "webp": "image/webp", "heic": "image/heic",
+            "bmp": "image/bmp", "tiff": "image/tiff",
+            "html": "text/html; charset=utf-8", "htm": "text/html; charset=utf-8",
+            "svg": "image/svg+xml",
+        }.get(meta["ext"], "application/octet-stream")
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Artifact-Encoding", encoding)
+        # 文件名放在响应头里要防 CRLF 注入：只保留可打印 ASCII，非 ASCII 用
+        # RFC 5987 风格的 percent 编码，避免中文名把头写坏或被塞入额外头。
+        from urllib.parse import quote as _quote
+        safe_name = _quote(meta["name"], safe="")
+        self.send_header("X-Artifact-Name", safe_name)
+        self.end_headers()
+        try:
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._host_ok() or not self._access_ok():

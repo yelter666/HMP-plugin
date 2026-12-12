@@ -105,6 +105,46 @@ def test_read_returns_text_for_markdown(home):
     assert result["size"] == len("# 标题\n正文".encode())
 
 
+def test_read_raw_returns_original_bytes_for_large_binary(home):
+    """大字版 PDF 这类大文件：HTTP 通道回原始字节，不受 WS base64 单帧限制。"""
+    payload = b"%PDF-1.7\n" + b"x" * (9 * 1024 * 1024)  # 9 MiB，超过 WS 8 MiB 帧上限
+    target = home / "大字版.pdf"
+    target.write_bytes(payload)
+    encoding, data, meta = workspace.read_raw({"path": str(target)})
+    assert encoding == "base64"
+    assert data == payload
+    assert meta["ext"] == "pdf"
+    assert meta["name"] == "大字版.pdf"
+    assert meta["size"] == len(payload)
+
+
+def test_read_raw_keeps_same_path_guards(home):
+    """HTTP 通道必须复用 read_file 的路径校验：越界、隐藏、非白名单都挡住。"""
+    (home / ".secret.md").write_text("x", encoding="utf-8")
+    (home / "ok.md").write_text("hello", encoding="utf-8")
+    (home / "bad.exe").write_bytes(b"MZ")
+
+    # 隐藏文件必须拒
+    with pytest.raises(workspace.WorkspaceError) as hidden:
+        workspace.read_raw({"path": str(home / ".secret.md")})
+    assert hidden.value.code == "PATH_DENIED"
+    # 非白名单后缀必须拒
+    with pytest.raises(workspace.WorkspaceError) as bad_ext:
+        workspace.read_raw({"path": str(home / "bad.exe")})
+    assert bad_ext.value.code == "EXT_NOT_ALLOWED"
+    # 正常文本文件回 text 编码
+    encoding, data, _ = workspace.read_raw({"path": str(home / "ok.md")})
+    assert encoding == "text" and data == b"hello"
+
+
+def test_read_raw_respects_max_bytes(home):
+    target = home / "big.pdf"
+    target.write_bytes(b"x" * (2 * 1024 * 1024))
+    with pytest.raises(workspace.WorkspaceError) as err:
+        workspace.read_raw({"path": str(target)}, max_bytes=1024)
+    assert err.value.code == "FILE_TOO_LARGE"
+
+
 def test_read_returns_base64_for_binary(home):
     payload = b"%PDF-1.4 fake"
     path = home / "r.pdf"

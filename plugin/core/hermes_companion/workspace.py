@@ -453,3 +453,59 @@ def read_file(params: dict[str, Any] | None = None) -> dict[str, Any]:
     else:
         base.update(encoding="base64", base64=base64.b64encode(payload).decode("ascii"))
     return base
+
+
+# HTTP 下载端点用的上限：HTTP 没有 WS 的 8 MiB 单帧约束，base64 也不必再膨胀
+# 1/3，所以可以放开到更大的值。仍是有界的，不能让手机触发无界读盘。
+MAX_HTTP_BYTES = 128 * 1024 * 1024
+
+
+def read_raw(params: dict[str, Any] | None = None, *,
+             max_bytes: int = MAX_HTTP_BYTES) -> tuple[str, bytes, dict[str, Any]]:
+    """给 HTTP 下载端点用：返回 (encoding, 原始字节, 元信息)。
+
+    与 `read_file` 共用同一套路径校验（home 内 / 白名单 / 非隐藏），区别只在
+    传输形态：这里不编码 base64、不受 WS 8 MiB 单帧限制。大字版 PDF 这类
+    大文件走这条 HTTP 通道，避免 `workspace.read` 把整份文件塞进单个 WS 帧
+    撑断连接（手机端表现为「连接已关闭」）。
+    """
+    params = params or {}
+    raw = str(params.get("path") or "").strip()
+    if not raw:
+        raise WorkspaceError("PATH_REQUIRED", "缺少文件路径")
+    target = _resolve(raw)
+
+    if target.name.startswith("."):
+        raise WorkspaceError("PATH_DENIED", "不读隐藏文件")
+    ext = _ext_of(target)
+    if ext not in ARTIFACT_EXTS:
+        raise WorkspaceError("EXT_NOT_ALLOWED", f"不支持直接打开 .{ext or '未知'} 文件")
+    if not target.is_file():
+        raise WorkspaceError("PATH_NOT_FILE", "这个路径不是文件")
+
+    try:
+        size = target.stat().st_size
+    except OSError:
+        raise WorkspaceError("PATH_UNREADABLE", "文件信息读不出来")
+    if size > max_bytes:
+        raise WorkspaceError(
+            "FILE_TOO_LARGE",
+            f"文件 {size / 1048576:.1f} MB，超过手机端打开的 {max_bytes / 1048576:.0f} MB 上限",
+        )
+
+    try:
+        payload = target.read_bytes()
+    except PermissionError:
+        raise WorkspaceError("PATH_DENIED", "没有权限读取这个文件")
+    except OSError:
+        raise WorkspaceError("PATH_UNREADABLE", "这个文件读不出来")
+
+    row = _file_row(target) or {}
+    meta = {
+        "path": str(target),
+        "name": target.name,
+        "ext": ext,
+        "size": int(row.get("size", size)),
+        "mtime": row.get("mtime"),
+    }
+    return ("text" if ext in TEXT_EXTS else "base64"), payload, meta
