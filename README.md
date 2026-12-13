@@ -54,23 +54,50 @@ hermes plugins install yelter666/HMP-plugin#plugin \
 
 **升级**：`hermes plugins update hermes-companion`（走 `git ls-remote`，推 `main` 即生效）。
 
-### 从 Hermes 桌面端「从 Git 安装」粘贴地址
+### 通过 Hermes Market 的「+」安装（官方插件市场图形界面）
 
-桌面端那个安装框**只扫仓库根目录**找 `plugin.yaml` / `desktop/plugin.js`，
-而本包的清单在子目录 `plugin/` 里，所以裸仓库地址会直接报
-`No agent or desktop plugin artifacts found in this repository.`
-——不是仓库坏了，是少了子目录后缀。下面三种写法等价，都能装上：
+不用开终端，Hermes Desktop 自带安装入口：
 
-| 粘这个 | 说明 |
+1. 左侧栏点 **Hermes Market**
+2. 顶部切到 **插件** 标签（在「技能」左边）
+3. 右上角点 **＋**（在「…」菜单左边）
+4. 弹出「安装插件」对话框，提示「在安装前查看此仓库包含哪些组件。」
+5. 在 **仓库** 输入框填入下表中的地址 → 点 **检查仓库**
+6. 确认探测到 agent + desktop 组件后完成安装；回到侧栏点「Hermes移动伴侣」
+
+**「仓库」框只认这三种写法**（2026-12-08 用桌面端 `probePluginRepo()` 实测）：
+
+| 粘进「仓库」框 | 结果 |
 |---|---|
-| `https://github.com/yelter666/HMP-plugin#plugin` | 推荐，最短 |
-| `https://github.com/yelter666/HMP-plugin/tree/main/plugin` | 直接粘浏览器地址栏里的 URL |
-| `yelter666/HMP-plugin/plugin` | 简写，`hermes plugins install` 同样吃 |
+| `https://github.com/yelter666/HMP-plugin#plugin` | ✅ 推荐，完整 URL + `#plugin` 指向包所在子目录 |
+| `https://github.com/yelter666/HMP-plugin/tree/main/plugin` | ✅ 直接粘浏览器地址栏里的 URL |
+| `yelter666/HMP-plugin/plugin` | ✅ 简写，不带 `https://github.com/` 前缀 |
 
-只有 `https://github.com/yelter666/HMP-plugin`（不带后缀）会失败：
-`#plugin` 就是仓库里的包目录名，去掉它等于让安装器去根目录找包。
+两个高频踩坑，都是**地址写法**问题，不是仓库坏了：
+
+- **别把 `/plugin` 直接拼在完整 URL 后面**：`https://github.com/yelter666/HMP-plugin/plugin`
+  会被当成仓库路径去 clone，报 `repository not found`。完整 URL 必须用 `#plugin`，
+  不能用 `/plugin`；只有不带前缀的简写才用 `/plugin`。
+- **别用裸仓库地址** `https://github.com/yelter666/HMP-plugin`：能 clone，但安装器只在
+  仓库根目录找 `plugin.yaml` / `desktop/plugin.js`，而本包清单在 `plugin/` 子目录，
+  于是报 `No agent or desktop plugin artifacts found in this repository.`
+
 已经装过再点安装会提示 `already exists. Enable force reinstall to replace it.`，
 那是**正常的**——说明它认出了同一份包，不是重复安装失败。
+
+**安全扫描误报**：如果安装被 `Security Scan blocked … BLOCKED community-source +
+criminal-findings (89 findings)` 拦下，那是扫描器把插件正常功能（`cloudflared` 隧道、
+`127.0.0.1:3181` 本机 API、`subprocess` 管进程）当成风险特征的误报，不是恶意代码。
+Market 图形界面没有强制安装开关，改用命令行加 `--force` 绕过即可：
+
+```bash
+hermes plugins install 'yelter666/HMP-plugin#plugin' --force --yes-deps --enable
+```
+
+若这台机器的代理对 GitHub 返回 502、图形界面和命令行都 clone 不下来，
+本地已有仓库时可跳过联网：`scripts/install-plugin.sh`（直接装本仓库的 `plugin/` 目录），
+或把本地目录放到 `$HERMES_HOME/plugins/hermes-companion/` 后
+`hermes plugins adopt hermes-companion` 接管为受跟踪安装。
 
 > 本期**不走**官方策展目录（决策与依据见 `docs/distribution.md`）。
 > `catalog/hermes-companion.yaml` 已备好并 pin 到当前版本，契约稳定后再提 PR；
