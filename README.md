@@ -134,6 +134,18 @@ node ../services/tunnel-enroll-hermes/test/enroll-worker.mjs   # 28 通过（零
   方案 A 只填 `HERMES_ENROLL_TOKEN`），重启插件后在面板点「开通固定地址」即可拿到
   `hermes-xxxx.aimobile.top`。没有凭据时插件不会假装能开通（0.2.6 起会直接说明缺哪个键），
   临时隧道照旧可用，只是地址会漂移、扫码后不久可能失效。
+- 「远程」卡片曾经显示过 `hermes-xxxx.aimobile.top`，现在又变回临时地址：
+  **本机开通记录丢了**。固定地址三件套里，隧道与 DNS 在 Cloudflare 侧不会自己消失，
+  第三件 `$HERMES_HOME/companion/tunnel-named.json` 在本机——重装/重置 Hermes、
+  手动清 `~/.hermes` 都会把它带走，插件读不到记录就退回 quick 隧道。
+  云上那半还在时不用重新开通，本机 `~/.cloudflared/cert.pem` 还有授权就能直接找回：
+
+  ```bash
+  bash scripts/restore-fixed-address.sh          # 自动挑 DNS 已生效的 hermes-* 隧道
+  bash scripts/restore-fixed-address.sh hermes-2ec2f3c918   # 或点名
+  ```
+
+  脚本取回隧道令牌、写回记录（0600）、重启网关并验证 `/health`，云上不新建任何东西。
 - 面板能开、但点「生成配对码」没有任何反应（两个通道都一样），日志里有
   `Failed to load plugin 'hermes-companion': No __init__.py in ~/.hermes/plugins/hermes-companion`：
   **插件缺 agent 侧入口**。新版 Hermes 的目录插件加载器要求 `plugin.yaml` 同级有 `__init__.py`
