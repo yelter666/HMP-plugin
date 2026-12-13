@@ -235,7 +235,8 @@ function ActionButton({ children, onClick, disabled, variant = 'secondary', titl
  */
 function ConnectionCard({
   mode, title, hint, address, statusText, tone, offer, ready, busy,
-  needProvision, onStart, onIssue, onProvision, onCopy, t
+  needProvision, provisionTitle, provisionBlocked,
+  onStart, onIssue, onProvision, onCopy, t
 }) {
   return jsxs('div', {
     style: {
@@ -289,7 +290,8 @@ function ConnectionCard({
           needProvision
             ? jsx(ActionButton, {
                 disabled: busy, onClick: onProvision,
-                title: t('provision'), children: t('provision')
+                title: provisionTitle || t('provision'),
+                children: provisionBlocked ? t('provisionMissing') : t('provision')
               })
             : null
         ]
@@ -533,6 +535,8 @@ function CompanionPane() {
         ready: Boolean(lanAddr),
         busy,
         needProvision: false,
+        provisionTitle: '',
+        provisionBlocked: false,
         onStart: () => start('lan'),
         onIssue: () => issue('lan'),
         onProvision: () => {},
@@ -551,7 +555,13 @@ function CompanionPane() {
         offer: tunnelOffer,
         ready: Boolean(tunnelAddr),
         busy,
-        needProvision: Boolean(tunnel && tunnel.can_provision && !tunnel.hostname),
+        // 有凭据 → 真能开通；没凭据 → 也要把按钮摆出来，点一下才知道缺什么
+        // （后端把缺的键写进 provision_blocked）。否则缺凭据的机器上看不到
+        // 任何「开通」入口，只能一直用会漂移的临时地址。
+        needProvision: Boolean(tunnel && !tunnel.hostname
+          && (tunnel.can_provision || tunnel.provision_blocked)),
+        provisionTitle: (tunnel && tunnel.provision_blocked) || '',
+        provisionBlocked: Boolean(tunnel && tunnel.provision_blocked),
         onStart: () => start('tunnel'),
         onIssue: () => issue('tunnel'),
         onProvision: provision,
@@ -838,6 +848,7 @@ export default {
         started: '已启动',
         stopped: '连接已停止',
         provision: '开通固定地址',
+        provisionMissing: '配置开通凭据',
         provisioned: '固定地址已就绪',
         refresh: '重新生成',
         codeLeft: sec => `${sec}s 后失效`,
@@ -897,6 +908,7 @@ export default {
         started: 'Started',
         stopped: 'Connection stopped',
         provision: 'Provision fixed address',
+        provisionMissing: 'Configure credentials',
         provisioned: 'Fixed address ready',
         refresh: 'Regenerate',
         codeLeft: sec => `expires in ${sec}s`,

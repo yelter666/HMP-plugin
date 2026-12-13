@@ -128,6 +128,12 @@ node ../services/tunnel-enroll-hermes/test/enroll-worker.mjs   # 28 通过（零
 
 - 探针与冒烟只读，真端口跑：`python tools/smoke/p1_bridge_smoke.py`
 - 面板打不开：设置 → 能力/插件 → 确认「桌面」开关；仍不行退出并重启 Hermes Desktop（桌面半只在启动与 Rescan 加载）；诊断 `hermes doctor`
+- 「远程」卡片只有 **临时地址**（`https://xxx.trycloudflare.com`），每次重连都换一个：
+  这台机器还没开通固定地址。固定地址需要一次性「开通」——把开通凭据写到
+  `$HERMES_HOME/companion/cloudflare.env`（模板见 `services/tunnel-enroll-hermes/cloudflare.env.example`，
+  方案 A 只填 `HERMES_ENROLL_TOKEN`），重启插件后在面板点「开通固定地址」即可拿到
+  `hermes-xxxx.aimobile.top`。没有凭据时插件不会假装能开通（0.2.6 起会直接说明缺哪个键），
+  临时隧道照旧可用，只是地址会漂移、扫码后不久可能失效。
 - 面板能开、但点「生成配对码」没有任何反应（两个通道都一样），日志里有
   `Failed to load plugin 'hermes-companion': No __init__.py in ~/.hermes/plugins/hermes-companion`：
   **插件缺 agent 侧入口**。新版 Hermes 的目录插件加载器要求 `plugin.yaml` 同级有 `__init__.py`

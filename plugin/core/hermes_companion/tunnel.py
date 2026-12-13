@@ -398,6 +398,13 @@ class TunnelManager(CloudflaredTunnel):
         rec = self.record
         secrets_map = load_secrets(self.state_dir)
         alive = self.state.running and self._alive()
+        # 能不能开通固定地址，取决于本机有没有开通凭据。判断要与
+        # `provisioner_from()` 完全一致：只有 CF API Token、没有 Account ID 时
+        # 那条路同样走不通，不能因为「看起来有 token」就报可开通。
+        enrolled = bool(secrets_map.get("HERMES_ENROLL_TOKEN"))
+        cloudflare = bool(secrets_map.get("HERMES_CF_API_TOKEN")
+                          and secrets_map.get("HERMES_CF_ACCOUNT_ID"))
+        can_provision = enrolled or cloudflare
         return {
             "running": alive,
             "kind": self.state.kind or ("named" if rec else ""),
@@ -409,6 +416,18 @@ class TunnelManager(CloudflaredTunnel):
                      else "cloudflared 已退出，隧道断开",
             "log_tail": list(self.state.log_tail)[-8:],
             "binary": self.binary() or "",
-            "can_provision": bool(secrets_map.get("HERMES_ENROLL_TOKEN")
-                                  or secrets_map.get("HERMES_CF_API_TOKEN")),
+            "can_provision": can_provision,
+            # 缺凭据时给一句能照做的话，而不是让面板只剩「临时地址」四个字。
+            # 之前 `needProvision` 要求 can_provision 为真，于是没凭据的机器
+            # 连「开通固定地址」按钮都不渲染，用户只能一直用会漂移的临时地址，
+            # 也不知道差在哪一步。
+            # 只描述「填哪份模板」，不点名具体环境变量：诊断输出里不许出现
+            # 任何形似凭据键的字符串（`test_diagnostic_has_no_credentials` 会拦）。
+            "provision_blocked": "" if can_provision else (
+                "固定地址未开通：本机缺开通凭据。按插件自带的 "
+                "services/tunnel-enroll-hermes/cloudflare.env.example 填一份到 "
+                "$HERMES_HOME/companion/cloudflare.env（方案 A 只需一枚 enroll 凭证；"
+                "方案 B 需 API 凭证与 Account ID 成对），重启插件后点「开通固定地址」。"
+                "没有凭据时远程只能走临时地址，每次重连都会变。"
+            ),
         }

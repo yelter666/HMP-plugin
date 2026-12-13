@@ -336,3 +336,59 @@ class GuardTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProvisionHintTest(unittest.TestCase):
+    """「远程为什么只有临时地址」不该让用户去猜。
+
+    真故障现场：面板远程卡片只显示「临时地址 · https://xxx.trycloudflare.com」，
+    没有任何「开通固定地址」入口——因为前端拿 `can_provision` 当显示条件，
+    而这一台机器根本没配开通凭据。用户既不知道该做什么，也不知道差在哪。
+    """
+
+    def _snapshot(self, state: Path) -> dict[str, Any]:
+        return TunnelManager(3181, state).snapshot()
+
+    def _clear_env(self) -> Any:
+        keys = ("HERMES_ENROLL_TOKEN", "HERMES_CF_API_TOKEN", "HERMES_CF_ACCOUNT_ID")
+        return mock.patch.dict(os.environ, {k: "" for k in keys})
+
+    def test_missing_credentials_explains_what_to_write(self):
+        with TemporaryDirectory() as tmp, self._clear_env():
+            state = Path(tmp)
+            snap = self._snapshot(state)
+            self.assertFalse(snap["can_provision"])
+            hint = snap["provision_blocked"]
+            self.assertIn("cloudflare.env", hint, "要指出该改哪个文件")
+            self.assertIn("enroll", hint, "要指出走哪条开通方式")
+            self.assertIn("临时地址", hint, "要说明没凭据时远程只能是临时地址")
+
+    def test_enroll_token_clears_the_hint(self):
+        with TemporaryDirectory() as tmp, self._clear_env():
+            state = Path(tmp)
+            (state / "cloudflare.env").write_text("HERMES_ENROLL_TOKEN=secret-enroll\n",
+                                                  encoding="utf-8")
+            snap = self._snapshot(state)
+            self.assertTrue(snap["can_provision"])
+            self.assertEqual(snap["provision_blocked"], "")
+            self.assertNotIn("secret-enroll", json.dumps(snap), "快照不能带出凭据本身")
+
+    def test_api_token_alone_is_not_enough(self):
+        """只有 CF API Token、没有 Account ID 时那条路走不通，不能谎报可开通。"""
+        with TemporaryDirectory() as tmp, self._clear_env():
+            state = Path(tmp)
+            (state / "cloudflare.env").write_text("HERMES_CF_API_TOKEN=tok\n",
+                                                  encoding="utf-8")
+            snap = self._snapshot(state)
+            self.assertFalse(snap["can_provision"])
+            self.assertIn("Account ID", snap["provision_blocked"],
+                          "要说明另一半缺的是什么")
+
+    def test_cloudflare_pair_is_enough(self):
+        with TemporaryDirectory() as tmp, self._clear_env():
+            state = Path(tmp)
+            (state / "cloudflare.env").write_text(
+                "HERMES_CF_API_TOKEN=tok\nHERMES_CF_ACCOUNT_ID=acct\n", encoding="utf-8")
+            snap = self._snapshot(state)
+            self.assertTrue(snap["can_provision"])
+            self.assertEqual(snap["provision_blocked"], "")
