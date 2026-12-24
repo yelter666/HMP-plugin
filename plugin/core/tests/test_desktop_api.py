@@ -1,0 +1,344 @@
+"""desktop.* 桥代发 REST 的契约测试（不需要真实网关）。
+
+钉住：
+1. 每个 HTTP 请求各取一张票，header 是 x-hermes-gateway-ticket；
+2. profile 由桥从 /api/profiles/active 解析，cron 系接口显式带 profile；
+3. 写操作的方法 / URL / body 白名单；
+4. 资源库候选路径提取规则与 iOS ArtifactCandidates 对齐；
+5. JSON-RPC 错误帧结构与未知方法拒绝。
+"""
+import json
+import sys
+import unittest
+import urllib.parse
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from hermes_companion import desktop_api as da  # noqa: E402
+
+
+class FakeGateway:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+        self.tickets = []
+
+    def http(self, method, url, headers, body):
+        self.calls.append((method, url, headers, body))
+        self.tickets.append(headers.get(da.HEADER))
+        if not self.responses:
+            raise AssertionError(f"unexpected request: {method} {url}")
+        return self.responses.pop(0)
+
+    def mint(self):
+        return f"tk-{len(self.tickets) + 1}"
+
+
+def q(url):
+    return urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+
+
+class ProfileDispatchTests(unittest.TestCase):
+    def test_profiles_bundles_listing_active_and_soul(self):
+        gw = FakeGateway([
+            (200, {"profiles": [{"name": "default", "is_default": True, "model": "m", "skill_count": 3}]}),
+            (200, {"active": "default", "current": "default"}),
+            (200, {"content": "hello soul", "exists": True}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILES, {}, http=gw.http)
+        self.assertEqual(result["active"], "default")
+        self.assertEqual(result["soul"]["content"], "hello soul")
+        self.assertEqual(result["profiles"][0]["name"], "default")
+        self.assertEqual([c[0] for c in gw.calls], ["GET", "GET", "GET"])
+        self.assertTrue(gw.calls[0][1].endswith("/api/profiles"))
+        self.assertTrue(gw.calls[1][1].endswith("/api/profiles/active"))
+        self.assertTrue(gw.calls[2][1].endswith("/api/profiles/default/soul"))
+        # 三次请求三张票
+        self.assertEqual(gw.tickets, ["tk-1", "tk-2", "tk-3"])
+
+    def test_unknown_desktop_method_rejected(self):
+        with self.assertRaises(da.DesktopApiError) as ctx:
+            da.dispatch("http://h", lambda: "tk", "desktop.nope", {}, http=FakeGateway([]).http)
+        self.assertEqual(ctx.exception.code, "UNKNOWN_METHOD")
+        self.assertFalse(da.is_desktop_method("desktop.nope"))
+
+    def test_empty_origin_fails_fast(self):
+        with self.assertRaises(da.DesktopApiError) as ctx:
+            da.dispatch("", lambda: "tk", da.METHOD_PROFILES, {}, http=FakeGateway([]).http)
+        self.assertEqual(ctx.exception.code, "GATEWAY_UNAVAILABLE")
+
+
+class MarketTests(unittest.TestCase):
+    def test_market_trims_rows_and_passes_profile(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, [{"name": "p1", "label": "P1", "secret": "x"}]),
+            (200, {"plugins": [{"name": "hub1", "runtime_status": "enabled", "path": "/big"}]}),
+            (200, [{"name": "s1", "enabled": True, "provenance": "bundled", "extra": 1}]),
+            (200, {"skills": [{"name": "o1", "identifier": "official/x/o1", "installed": False}]}),
+            (200, {"servers": [{"name": "m1", "enabled": True, "env": {"K": "***"}}]}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_MARKET, {}, http=gw.http)
+        self.assertEqual(result["profile"], "default")
+        self.assertEqual(result["plugins"], [{"name": "p1", "label": "P1"}])
+        self.assertEqual(result["plugin_hub"], [{"name": "hub1", "runtime_status": "enabled"}])
+        self.assertEqual(result["skills"], [{"name": "s1", "enabled": True, "provenance": "bundled"}])
+        self.assertEqual(result["skill_hub"][0]["identifier"], "official/x/o1")
+        self.assertEqual(result["mcp_servers"], [{"name": "m1", "enabled": True}])
+        # 5 个数据接口都显式带 profile
+        for call in gw.calls[1:]:
+            self.assertEqual(q(call[1]).get("profile"), ["default"], call[1])
+        self.assertEqual(len(gw.tickets), 6)
+        self.assertEqual(len(set(gw.tickets)), 6, "票据一次性，不得复用")
+
+    def test_toggle_sends_put_with_body_and_profile(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"ok": True}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_MARKET_TOGGLE,
+                             {"name": "apple-notes", "enabled": False}, http=gw.http)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["enabled"])
+        method, url, headers, body = gw.calls[1]
+        self.assertEqual(method, "PUT")
+        self.assertTrue(url.startswith("http://h/api/skills/toggle?"))
+        self.assertEqual(json.loads(body), {"name": "apple-notes", "enabled": False})
+        self.assertEqual(headers["Content-Type"], "application/json")
+
+    def test_install_and_uninstall(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"ok": True}),
+        ])
+        da.dispatch("http://h", gw.mint, da.METHOD_MARKET_INSTALL,
+                    {"identifier": "official/research/foo"}, http=gw.http)
+        self.assertEqual(gw.calls[1][0], "POST")
+        self.assertIn("/api/skills/hub/install", gw.calls[1][1])
+        self.assertEqual(json.loads(gw.calls[1][3]), {"identifier": "official/research/foo"})
+
+        gw2 = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"ok": True}),
+        ])
+        da.dispatch("http://h", gw2.mint, da.METHOD_MARKET_UNINSTALL,
+                    {"name": "foo"}, http=gw2.http)
+        self.assertIn("/api/skills/hub/uninstall", gw2.calls[1][1])
+        self.assertEqual(json.loads(gw2.calls[1][3]), {"name": "foo"})
+
+    def test_bad_args_rejected_before_http(self):
+        gw = FakeGateway([])
+        with self.assertRaises(da.DesktopApiError) as ctx:
+            da.dispatch("http://h", gw.mint, da.METHOD_MARKET_TOGGLE,
+                        {"name": "a/b", "enabled": True}, http=gw.http)
+        self.assertEqual(ctx.exception.code, "BAD_ARG")
+        with self.assertRaises(da.DesktopApiError):
+            da.dispatch("http://h", gw.mint, da.METHOD_MARKET_TOGGLE,
+                        {"name": "ok", "enabled": "yes"}, http=gw.http)
+        self.assertEqual(gw.calls, [])
+
+    def test_search_requires_query(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"results": [{"name": "r1", "identifier": "official/a/r1"}],
+                   "source_counts": {"official": 1}, "timed_out": False}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_MARKET_SEARCH,
+                             {"q": "git"}, http=gw.http)
+        self.assertEqual(result["results"], [{"name": "r1", "identifier": "official/a/r1"}])
+        self.assertEqual(q(gw.calls[1][1])["q"], ["git"])
+        with self.assertRaises(da.DesktopApiError):
+            da.dispatch("http://h", gw.mint, da.METHOD_MARKET_SEARCH, {"q": " "},
+                        http=FakeGateway([]).http)
+
+    def test_upstream_error_maps_to_typed_error(self):
+        gw = FakeGateway([(200, {"active": "default"}),
+                          (403, {"detail": "profile_scope_mismatch"})])
+        with self.assertRaises(da.DesktopApiError) as ctx:
+            da.dispatch("http://h", gw.mint, da.METHOD_MARKET, {}, http=gw.http)
+        self.assertEqual(ctx.exception.code, "UPSTREAM_REFUSED")
+        self.assertIn("profile_scope_mismatch", ctx.exception.message)
+
+
+class RoutineTests(unittest.TestCase):
+    def test_routines_bundles_three_lists_with_profile(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"jobs": [{"id": "j1", "name": "N", "schedule": {"expr": "* * * * *"},
+                             "hermes_home": "/huge"}]}),
+            (200, {"blueprints": [{"key": "morning-brief", "title": "Morning",
+                                   "fields": [], "prefill": {"prompt": "x"}}]}),
+            (200, {"targets": [{"id": "local", "name": "Local", "home_target_set": True}]}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_ROUTINES, {}, http=gw.http)
+        self.assertEqual(result["jobs"][0]["id"], "j1")
+        self.assertNotIn("hermes_home", result["jobs"][0])
+        self.assertEqual(result["blueprints"][0]["key"], "morning-brief")
+        self.assertEqual(result["targets"], [{"id": "local", "name": "Local"}])
+        for call in gw.calls[1:]:
+            self.assertEqual(q(call[1]).get("profile"), ["default"])
+
+    def test_action_paths_and_delete(self):
+        for action, method, suffix in [
+            ("pause", "POST", "/pause"),
+            ("resume", "POST", "/resume"),
+            ("trigger", "POST", "/trigger"),
+            ("cancel", "POST", "/cancel"),
+            ("delete", "DELETE", ""),
+        ]:
+            gw = FakeGateway([(200, {"active": "default"}), (200, {"ok": True})])
+            result = da.dispatch("http://h", gw.mint, da.METHOD_ROUTINE_ACTION,
+                                 {"job_id": "abc123", "action": action}, http=gw.http)
+            self.assertTrue(result["ok"])
+            call = gw.calls[1]
+            self.assertEqual(call[0], method, action)
+            self.assertTrue(call[1].startswith(f"http://h/api/cron/jobs/abc123{suffix}?"))
+            self.assertEqual(q(call[1])["profile"], ["default"])
+            self.assertIsNone(call[3])
+        gw = FakeGateway([])
+        with self.assertRaises(da.DesktopApiError) as ctx:
+            da.dispatch("http://h", gw.mint, da.METHOD_ROUTINE_ACTION,
+                        {"job_id": "abc", "action": "explode"}, http=gw.http)
+        self.assertEqual(ctx.exception.code, "BAD_ARG")
+
+    def test_runs_uses_limit_and_quotes_id(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"runs": [{"id": "r1", "status": "ok", "messages": [1, 2]}], "limit": 5}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_ROUTINE_RUNS,
+                             {"job_id": "abc", "limit": 5}, http=gw.http)
+        self.assertEqual(result["runs"], [{"id": "r1", "status": "ok"}])
+        self.assertEqual(q(gw.calls[1][1])["limit"], ["5"])
+
+    def test_create_direct_job_whitelists_fields(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"id": "new1", "name": "Brief", "schedule": {"expr": "0 9 * * *"}}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_ROUTINE_CREATE,
+                             {"name": "Brief", "prompt": "say hi",
+                              "schedule": "0 9 * * *", "deliver": "local",
+                              "profile": "other", "shell": "rm -rf"}, http=gw.http)
+        self.assertTrue(result["ok"])
+        body = json.loads(gw.calls[1][3])
+        self.assertEqual(body["schedule"], "0 9 * * *")
+        self.assertEqual(body["name"], "Brief")
+        self.assertNotIn("profile", body, "profile 只走 query，不接受调用方塞进 body")
+        self.assertNotIn("shell", body)
+        with self.assertRaises(da.DesktopApiError):
+            da.dispatch("http://h", gw.mint, da.METHOD_ROUTINE_CREATE,
+                        {"name": "x"}, http=FakeGateway([]).http)
+
+    def test_create_from_blueprint(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"id": "b1", "name": "Morning briefing"}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_ROUTINE_CREATE,
+                             {"blueprint": "morning-brief", "values": {"time": "08:00"}},
+                             http=gw.http)
+        self.assertEqual(result["job"]["id"], "b1")
+        self.assertIn("/api/cron/blueprints/instantiate", gw.calls[1][1])
+        self.assertEqual(json.loads(gw.calls[1][3]),
+                         {"blueprint": "morning-brief", "values": {"time": "08:00"}})
+
+
+class CandidateExtractionTests(unittest.TestCase):
+    def test_media_markers_and_tool_call_args(self):
+        messages = [
+            {"role": "user", "content": "写一份报告"},
+            {"role": "assistant", "content": "见 MEDIA:/Users/me/out/report.pdf。",
+             "tool_calls": [{"function": {
+                 "name": "write_file",
+                 "arguments": json.dumps({"path": "/Users/me/out/chart.png", "text": "x"})}}]},
+            {"role": "tool", "tool_name": "write_file", "content": "wrote /Users/me/out/notes.md ok"},
+        ]
+        found = da.extract_candidates(messages)
+        self.assertIn("/Users/me/out/report.pdf", found)
+        self.assertIn("/Users/me/out/chart.png", found)
+        self.assertIn("/Users/me/out/notes.md", found)
+        self.assertNotIn("/Users/me/out", found)
+
+    def test_filters_non_whitelisted_and_urls(self):
+        messages = [{"role": "assistant",
+                     "content": "MEDIA:/Users/me/a.zip https://example.com/x.pdf",
+                     "tool_calls": [{"function": {
+                         "name": "write_file",
+                         "arguments": "{\"path\": \"~/out/final.md\"}"}}]}]
+        found = da.extract_candidates(messages)
+        self.assertEqual(found, ["~/out/final.md"])
+
+    def test_library_aggregates_and_dedupes(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"sessions": [
+                {"id": "s1", "title": "报告", "last_active": 200.0, "message_count": 3,
+                 "archived": 0, "hidden": 0},
+                {"id": "s2", "title": "旧的", "last_active": 100.0, "message_count": 1,
+                 "archived": 0, "hidden": 0},
+                {"id": "s3", "title": "归档", "archived": 1},
+            ]}),
+            (200, {"messages": [
+                {"role": "assistant", "content": "MEDIA:/Users/me/r.md"},
+                {"role": "assistant", "content": "",
+                 "tool_calls": [{"function": {"name": "write_file",
+                                 "arguments": "{\"path\": \"/Users/me/b.png\"}"}}]},
+            ]}),
+            (200, {"messages": [{"role": "assistant", "content": "MEDIA:/Users/me/r.md"}]}),
+        ])
+        entries = [
+            {"path": "/Users/me/r.md", "name": "r.md", "ext": "md", "size": 10, "mtime": 150.0},
+            {"path": "/Users/me/b.png", "name": "b.png", "ext": "png", "size": 20, "mtime": 180.0},
+        ]
+        with mock.patch.object(da.workspace, "list_artifacts",
+                               return_value={"entries": entries}) as patched:
+            result = da.dispatch("http://h", gw.mint, da.METHOD_LIBRARY,
+                                 {"limit": 5}, http=gw.http)
+        self.assertEqual(result["count"], 2)
+        # 按 mtime 倒序
+        self.assertEqual([i["path"] for i in result["items"]], ["/Users/me/b.png", "/Users/me/r.md"])
+        self.assertEqual(result["items"][0]["session_id"], "s1")
+        # 归档会话被跳过：只拉了两个会话的消息
+        self.assertEqual(len(result["sessions"]), 2)
+        self.assertEqual(patched.call_count, 1, "第二个会话的候选与第一个重复，但仍核对了一次")
+        session_call = gw.calls[2][1]
+        self.assertIn("/api/sessions/s1/messages", session_call)
+        self.assertEqual(q(session_call)["order"], ["oldest"])
+        self.assertEqual(q(session_call)["include_compacted"], ["true"])
+        self.assertEqual(q(session_call)["profile"], ["default"])
+
+    def test_hidden_directory_paths_are_not_library_items(self):
+        self.assertFalse(da._visible_artifact_path("/Users/me/.hermes/config.yaml"))
+        self.assertFalse(da._visible_artifact_path("/Users/me/.config/app/x.png"))
+        self.assertTrue(da._visible_artifact_path("/Users/me/out/report.md"))
+        self.assertTrue(da._visible_artifact_path("/Users/me/.env.md"), "隐藏目录才跳过，文件名规则交给 workspace")
+
+    def test_library_session_messages_404_is_tolerated(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"sessions": [{"id": "gone", "title": "x"}]}),
+            (404, {"detail": "not_found"}),
+        ])
+        with mock.patch.object(da.workspace, "list_artifacts") as patched:
+            result = da.dispatch("http://h", gw.mint, da.METHOD_LIBRARY, {}, http=gw.http)
+        self.assertEqual(result["items"], [])
+        patched.assert_not_called()
+
+
+class ErrorFrameTests(unittest.TestCase):
+    def test_error_frame_shape(self):
+        frame = da.error_frame("rpc-1", "UPSTREAM_REFUSED", "主机拒绝了请求",
+                               da.METHOD_ROUTINE_ACTION)
+        self.assertEqual(frame["jsonrpc"], "2.0")
+        self.assertEqual(frame["id"], "rpc-1")
+        self.assertEqual(frame["error"]["code"], -32601)
+        self.assertEqual(frame["error"]["data"]["code"], "UPSTREAM_REFUSED")
+        self.assertEqual(frame["error"]["data"]["method"], da.METHOD_ROUTINE_ACTION)
+        self.assertEqual(frame["error"]["data"]["source"], "hermes-companion-bridge")
+
+
+if __name__ == "__main__":
+    unittest.main()

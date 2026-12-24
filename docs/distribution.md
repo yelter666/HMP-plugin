@@ -291,6 +291,7 @@ hermes plugins update hermes-companion
 
 | App（iOS） | 插件 | Hermes | 契约变更 | 说明 |
 |---|---|---|---|---|
+| 0.5.x | **0.2.7** | ≥ 0.23 | 新增桥自持 `desktop.*` JSON-RPC（智能体 / Hermes Market / 资源库 / 例行任务） | 桥用一次性 `native-http` 票据代发网关 REST：`desktop.profiles`（`/api/profiles*`、SOUL）、`desktop.market`（dashboard 插件、技能、技能中心、MCP，含 `market.search/toggle/install/uninstall`）、`desktop.library`（聚合最近会话消息产物并经 `workspace.list_artifacts` 核验）、`desktop.routines`（cron jobs / blueprints / runs / 暂停·恢复·触发·取消·删除·新建）。旧 App 忽略；0.5.0 起 App 抬 `PluginVersion.minimum` 到 0.2.7，旧桥握手直接提示升级 |
 | 1.0.x | **0.2.6** | ≥ 0.23 | 无（面板提示补齐） | 远程卡片在「没有开通凭据」时不再静默只给临时地址：`/status` 的 `tunnel` 增加 `provision_blocked`（明确缺哪个键、写进哪个文件），面板据此显示「配置开通凭据」入口，点一下就能看到后端给出的缺失项。`can_provision` 收紧为与 `provisioner_from()` 同条件（只有 CF API Token、没有 Account ID 不再算可开通）。仅增字段与文案，旧客户端忽略 |
 | 1.0.x | **0.2.5** | ≥ 0.23 | 无（纯加固，面板出码恢复） | 补 `plugin/__init__.py`：新版 Hermes 的目录插件加载器要求 `plugin.yaml` 同级有 `__init__.py` + `register(ctx)`，缺失时插件整体加载失败、`/api/plugins/hermes-companion/*` 不再挂载，面板点「生成配对码」无反应。纯宿主适配，无 RPC、无握手、无配对语义变化；旧宿主忽略该文件 |
 | 1.0.x | **0.2.4** | ≥ 0.23 | 无（新增可选 `stream.replay`，向后兼容） | 桥为每台设备留最近 240 帧 / 512 KB / 5 分钟（`buffers.py`），重连后手机用 `stream.replay`（参数同上游 `events.since`：`last_sequence` + `replay_epoch`）取回漏掉的增量；有在途 `prompt.submit` 时手机断开不再立刻关上游（宽限期 60s），避免网关把「客户端消失」当中止。旧 App 不调新方法即可，无需重新配对；旧桥不回该方法，App 静默回退 `events.since` |

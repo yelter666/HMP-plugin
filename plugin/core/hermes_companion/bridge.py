@@ -56,6 +56,7 @@ from .sessions import LiveSession, SessionHub
 from .tickets import TicketBroker, TicketError
 from . import workspace
 from . import session_delete
+from . import desktop_api
 from .uplink import UpstreamLink
 from .wsproto import (
     CLOSE_SERVICE_RESTART,
@@ -555,12 +556,14 @@ class _Handler(BaseHTTPRequestHandler):
     def _serve_local(self, raw: str, conn, session: LiveSession, state: BridgeState) -> bool:
         """桥自持的方法：本地答完，不问上游。
 
-        workspace 三条（挑目录 / 列产物 / 读文件）走 `_LOCAL_METHODS`；
+        workspace 五条（挑目录 / 列产物 / 读文件 / 建目录 / 写附件）走 `_LOCAL_METHODS`；
         `stream.replay` 返回本设备断线期间桥替它留住的帧；
         另有一条 `session.delete`：它确实要打到上游，但**不能**走 WS 透传——
         手机协商的是 canonical 子协议，authority 路由没有 `session.delete`
         （legacy 同名 handler 被有意屏蔽），转发必然 -32601。桌面 UI 删除走的是
         REST `DELETE /api/sessions/{id}`，这里用一次性 native-http 票据代发同一条。
+        桌面四栏目的 `desktop.*`（智能体 / Hermes Market / 资源库 / 例行任务）同理，
+        全部走 REST 代发（见 `desktop_api.py`）。
 
         返回 True 表示这一帧已经处理完毕（无论成功还是报错），调用方跳过转发。
         非本地方法原样返回 False，交给策略层。
@@ -580,6 +583,9 @@ class _Handler(BaseHTTPRequestHandler):
 
         if method == "session.delete":
             return self._serve_session_delete(msg_id, params, conn, state)
+
+        if desktop_api.is_desktop_method(method):
+            return self._serve_desktop(msg_id, method, params, conn, state)
 
         handler = _LOCAL_METHODS.get(method)
         if handler is None:
@@ -647,6 +653,30 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:  # noqa: BLE001 - 取票/网络异常不该拖垮连接
             frame = session_delete.error_frame(
                 msg_id, "DELETE_FAILED", "删除会话失败，请稍后重试", "session.delete")
+            state.stats.inc("denied")
+        conn.send_text(json.dumps(frame, ensure_ascii=False))
+        return True
+
+    def _serve_desktop(self, msg_id, method: str, params: dict[str, Any], conn,
+                       state: BridgeState) -> bool:
+        """桌面四栏目（智能体 / Market / 资源库 / 例行任务）：桥用一次性票据代发 REST。"""
+        try:
+            endpoint = state.broker.ensure()
+            result = desktop_api.dispatch(
+                endpoint.api_origin,
+                lambda: state.broker.mint_http().value,
+                method, params)
+            frame: dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id, "result": result}
+        except desktop_api.DesktopApiError as exc:
+            frame = desktop_api.error_frame(msg_id, exc.code, exc.message, method)
+            state.stats.inc("denied")
+        except TicketError as exc:
+            frame = desktop_api.error_frame(
+                msg_id, "GATEWAY_UNAVAILABLE", f"网关未就绪：{exc.message}", method)
+            state.stats.inc("denied")
+        except Exception:  # noqa: BLE001 - 取票/网络异常不该拖垮连接
+            frame = desktop_api.error_frame(
+                msg_id, "DESKTOP_FAILED", "读取桌面数据失败，请稍后重试", method)
             state.stats.inc("denied")
         conn.send_text(json.dumps(frame, ensure_ascii=False))
         return True
