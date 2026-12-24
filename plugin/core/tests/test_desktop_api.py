@@ -58,6 +58,48 @@ class ProfileDispatchTests(unittest.TestCase):
         # 三次请求三张票
         self.assertEqual(gw.tickets, ["tk-1", "tk-2", "tk-3"])
 
+    def test_profile_sessions_reads_rest_for_named_profile(self):
+        gw = FakeGateway([
+            (200, {"sessions": [
+                {"id": "local-a", "title": "新对话", "source": "gui", "message_count": 2,
+                 "last_activity_at": 1700000000.0, "profile_name": "agent", "hidden": 0,
+                 "archived": False, "secret_transcript": "must not leak"},
+                {"id": "local-b", "title": "Bot Chat", "hidden": 1, "archived": False},
+                {"id": "local-c", "title": "归档的", "hidden": 0, "archived": True},
+            ]}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_SESSIONS,
+                             {"name": "agent", "limit": 60}, http=gw.http)
+        self.assertEqual(result["profile"], "agent")
+        self.assertEqual([row["id"] for row in result["sessions"]], ["local-a"])
+        row = result["sessions"][0]
+        self.assertEqual(row["profile_name"], "agent")
+        self.assertNotIn("secret_transcript", row, "REST 行只裁剪转发列表要用的字段")
+        query = q(gw.calls[0][1])
+        self.assertEqual(query["profile"], ["agent"])
+        self.assertEqual(query["order"], ["recent"])
+        self.assertEqual(query["limit"], ["60"])
+        self.assertTrue(gw.calls[0][1].startswith("http://h/api/sessions?"))
+
+    def test_profile_sessions_accepts_scoped_ticket_and_defaults_profile_name(self):
+        gw = FakeGateway([(200, {"sessions": [{"id": "local-x", "title": "", "hidden": 0}]})])
+        seen = []
+
+        def mint_scoped(scope, purpose):
+            seen.append((scope, purpose))
+            return f"tk-{scope}"
+
+        result = da.dispatch("http://h", gw.mint, da.METHOD_SESSIONS,
+                             {"name": "work", "limit": 999}, http=gw.http,
+                             mint_scoped=mint_scoped)
+        self.assertEqual(seen, [("work", "native-http")], "按目标 profile 取票")
+        self.assertEqual(gw.tickets, ["tk-work"])
+        self.assertEqual(result["sessions"][0]["profile_name"], "work")
+        self.assertEqual(q(gw.calls[0][1])["limit"], ["200"], "limit 有上限")
+        with self.assertRaises(da.DesktopApiError):
+            da.dispatch("http://h", gw.mint, da.METHOD_SESSIONS, {"name": "../x"},
+                        http=gw.http)
+
     def test_unknown_desktop_method_rejected(self):
         with self.assertRaises(da.DesktopApiError) as ctx:
             da.dispatch("http://h", lambda: "tk", "desktop.nope", {}, http=FakeGateway([]).http)
@@ -245,6 +287,100 @@ class RoutineTests(unittest.TestCase):
         self.assertEqual(json.loads(gw.calls[1][3]),
                          {"blueprint": "morning-brief", "values": {"time": "08:00"}})
 
+    def test_jobs_carry_live_state_and_edit_fields(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"jobs": [
+                {"id": "j1", "name": "N", "catch_up": True, "context_from": ["self"],
+                 "no_agent": True, "script": "scripts/x.sh",
+                 "latest_execution": {"status": "claimed", "error": "secret"}},
+                {"id": "j2", "name": "M", "latest_execution": {"status": "failed"}},
+                {"id": "j3", "name": "P", "live_execution": {"id": "e1"}},
+            ]}),
+            (200, {"blueprints": []}),
+            (200, {"targets": []}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_ROUTINES, {}, http=gw.http)
+        self.assertTrue(result["jobs"][0]["live"])
+        self.assertFalse(result["jobs"][1]["live"])
+        self.assertTrue(result["jobs"][2]["live"])
+        self.assertEqual(result["jobs"][0]["catch_up"], True)
+        self.assertEqual(result["jobs"][0]["context_from"], ["self"])
+        self.assertTrue(result["jobs"][0]["no_agent"])
+        self.assertEqual(result["jobs"][0]["script"], "scripts/x.sh")
+        self.assertNotIn("latest_execution", result["jobs"][0])
+        self.assertNotIn("live_execution", result["jobs"][2])
+
+    def test_update_whitelists_fields_and_puts(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"id": "abc", "name": "N2", "schedule": {"expr": "0 9 * * *"},
+                   "latest_execution": {"status": "running"}}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_ROUTINE_UPDATE, {
+            "job_id": "abc",
+            "updates": {"name": "N2", "prompt": "do it", "schedule": "0 9 * * *",
+                        "deliver": "origin", "catch_up": True, "repeat": 3,
+                        "context_from": ["self"], "model": "", "provider": None},
+            "profile": "other", "shell": "rm -rf",
+        }, http=gw.http)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["updated"], sorted([
+            "name", "prompt", "schedule", "deliver", "catch_up", "repeat",
+            "context_from", "model", "provider",
+        ]))
+        self.assertTrue(result["job"]["live"])
+        call = gw.calls[1]
+        self.assertEqual(call[0], "PUT")
+        self.assertTrue(call[1].startswith("http://h/api/cron/jobs/abc?"))
+        self.assertEqual(q(call[1])["profile"], ["default"])
+        body = json.loads(call[3])
+        self.assertEqual(set(body["updates"]), {
+            "name", "prompt", "schedule", "deliver", "catch_up", "repeat",
+            "context_from", "model", "provider",
+        })
+        self.assertEqual(body["updates"]["catch_up"], True)
+        self.assertIs(body["updates"]["repeat"], 3)
+        self.assertEqual(body["updates"]["context_from"], ["self"])
+        self.assertIsNone(body["updates"]["model"])
+        self.assertIsNone(body["updates"]["provider"])
+        self.assertNotIn("profile", body, "profile 只走 query，不接受调用方塞进 body")
+        self.assertNotIn("shell", body)
+
+    def test_update_clears_tristate_and_rejects_bad_updates(self):
+        gw = FakeGateway([
+            (200, {"active": "default"}),
+            (200, {"id": "abc", "name": "N", "schedule": {"expr": "0 9 * * *"}}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_ROUTINE_UPDATE,
+                             {"job_id": "abc",
+                              "updates": {"catch_up": None, "repeat": None,
+                                          "context_from": [], "deliver": ""}},
+                             http=gw.http)
+        self.assertTrue(result["ok"])
+        updates = json.loads(gw.calls[1][3])["updates"]
+        self.assertIsNone(updates["catch_up"])
+        self.assertIsNone(updates["repeat"])
+        self.assertEqual(updates["context_from"], [])
+        self.assertEqual(updates["deliver"], "local")
+
+        for bad in [
+            {"job_id": "abc", "updates": {}},
+            {"job_id": "abc", "updates": {"shell": "x"}},
+            {"job_id": "abc", "updates": {"prompt": "  "}},
+            {"job_id": "abc", "updates": {"catch_up": "yes"}},
+            {"job_id": "abc", "updates": {"repeat": 0}},
+            {"job_id": "abc", "updates": {"repeat": True}},
+            {"job_id": "abc", "updates": {"context_from": [1]}},
+            {"job_id": "abc", "updates": {"context_from": ["x"] * 11}},
+        ]:
+            empty = FakeGateway([])
+            with self.assertRaises(da.DesktopApiError) as ctx:
+                da.dispatch("http://h", empty.mint, da.METHOD_ROUTINE_UPDATE, bad,
+                            http=empty.http)
+            self.assertEqual(ctx.exception.code, "BAD_ARG", bad)
+            self.assertEqual(empty.calls, [], bad)
+
 
 class CandidateExtractionTests(unittest.TestCase):
     def test_media_markers_and_tool_call_args(self):
@@ -328,6 +464,300 @@ class CandidateExtractionTests(unittest.TestCase):
         patched.assert_not_called()
 
 
+class ScopedGateway(FakeGateway):
+    """记录了每次取票的 (profile 作用域, purpose)，供按 profile 取票的方法测试。"""
+
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.scopes = []
+
+    def mint_scoped(self, scope, purpose):
+        self.scopes.append((scope, purpose))
+        return f"tk-{len(self.tickets) + 1}"
+
+
+class ProfileDetailTests(unittest.TestCase):
+    def test_detail_aggregates_sections_with_profile_scoped_tickets(self):
+        gw = ScopedGateway([
+            (200, {"profiles": [
+                {"name": "default", "is_default": True},
+                {"name": "work", "description": "工作报告",
+                 "ui_meta": {"hermes-bots": {"title": "Work", "color": "#112233"}}},
+            ]}),
+            (200, {"content": "soul body", "exists": True}),
+            (200, [{"name": "apple-notes", "enabled": True, "usage": 3, "secret": "drop"}]),
+            (200, [{"name": "web", "label": "Web", "enabled": True, "available": True, "extra": 1}]),
+            (200, {"servers": [{"name": "blender", "enabled": True, "transport": "stdio",
+                                "env": {"K": "***"}}]}),
+            (200, [{"name": "hermes-companion", "label": "伴侣", "version": "0.2.7", "path": "/x"}]),
+            (200, [{"id": "j1", "name": "晨报", "prompt": "big prompt", "schedule_display": "每天 9:00",
+                    "enabled": True, "state": "scheduled"}]),
+            (200, {"active": "", "providers": [{"name": "mem0"}], "builtin_files": {"memory": 2, "user": 1}}),
+            (200, {"totals": {"total_input": 10, "total_output": 20, "total_sessions": 1},
+                   "period_days": 30}),
+            (200, {"platforms": [{"id": "telegram", "name": "Telegram", "configured": False,
+                                  "enabled": False, "env_vars": ["TG_TOKEN"]}]}),
+            (200, {"providers": [{"slug": "agnes", "name": "Agnes", "models": ["m1"],
+                                  "is_current": True, "pricing": {"x": 1}}]}),
+        ])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILE, {"name": "work"},
+                             http=gw.http, mint_scoped=gw.mint_scoped)
+        self.assertEqual(result["profile"]["name"], "work")
+        self.assertEqual(result["soul"]["content"], "soul body")
+        self.assertEqual(result["skills"], [{"name": "apple-notes", "enabled": True, "usage": 3}])
+        self.assertEqual(result["toolsets"], [{"name": "web", "label": "Web", "enabled": True,
+                                               "available": True}])
+        self.assertEqual(result["mcp_servers"], [{"name": "blender", "enabled": True,
+                                                  "transport": "stdio"}])
+        self.assertEqual(result["plugins"], [{"name": "hermes-companion", "label": "伴侣",
+                                              "version": "0.2.7"}])
+        self.assertEqual(result["routines"][0]["id"], "j1")
+        self.assertNotIn("prompt", result["routines"][0], "例行任务列表不把整段提示词塞进帧")
+        self.assertEqual(result["memory"]["builtin_files"], {"memory": 2, "user": 1})
+        self.assertEqual(result["memory"]["providers"], ["mem0"])
+        self.assertEqual(result["usage"]["totals"]["total_input"], 10)
+        self.assertEqual(result["usage"]["period_days"], 30)
+        self.assertEqual(result["platforms"], [{"id": "telegram", "name": "Telegram",
+                                                "configured": False, "enabled": False}])
+        self.assertEqual(result["models"]["providers"][0]["slug"], "agnes")
+        self.assertNotIn("pricing", result["models"]["providers"][0])
+        # 第一个请求是不带 profile 的列表；其余 10 个都按目标 profile 取票并带 ?profile=
+        self.assertEqual(gw.scopes[0], (None, "native-http"))
+        for call, scope in zip(gw.calls[1:], gw.scopes[1:]):
+            if not call[1].endswith("/soul"):
+                self.assertEqual(q(call[1]).get("profile"), ["work"], call[1])
+            self.assertEqual(scope, ("work", "native-http"), call[1])
+        self.assertEqual(len(set(gw.tickets)), len(gw.tickets), "票据一次性，不得复用")
+
+    def test_detail_unknown_profile_rejected_before_other_calls(self):
+        gw = ScopedGateway([(200, {"profiles": [{"name": "default"}]})])
+        with self.assertRaises(da.DesktopApiError) as ctx:
+            da.dispatch("http://h", gw.mint, da.METHOD_PROFILE, {"name": "ghost"},
+                        http=gw.http, mint_scoped=gw.mint_scoped)
+        self.assertEqual(ctx.exception.code, "NOT_FOUND")
+        self.assertEqual(len(gw.calls), 1)
+
+    def test_detail_bad_name_rejected_before_http(self):
+        gw = ScopedGateway([])
+        for bad in ("..", "A/B", "", "x" * 60, "中文"):
+            with self.assertRaises(da.DesktopApiError) as ctx:
+                da.dispatch("http://h", gw.mint, da.METHOD_PROFILE, {"name": bad},
+                            http=gw.http, mint_scoped=gw.mint_scoped)
+            self.assertEqual(ctx.exception.code, "BAD_ARG")
+        self.assertEqual(gw.calls, [])
+
+
+class ProfileCreateTests(unittest.TestCase):
+    def test_create_posts_with_create_ticket_and_writes_ui_meta(self):
+        gw = ScopedGateway([(200, {"ok": True, "name": "triage", "warnings": ["w"], "model_set": True})])
+        configured = []
+
+        def configure(name, ui_meta):
+            configured.append((name, ui_meta))
+            return {"ok": True}
+
+        result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_CREATE, {
+            "name": "triage", "description": " 分拣邮件 ", "display_name": "Triage",
+            "color": "#4F7CFF", "clone_from": "default", "no_skills": False,
+            "share_auth": True, "soul": "soul\nbody\n", "provider": "agnes-ai", "model": "m1",
+        }, http=gw.http, mint_scoped=gw.mint_scoped, configure=configure)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["name"], "triage")
+        self.assertEqual(result["warnings"], ["w"])
+        self.assertTrue(result["ui_meta_applied"])
+        self.assertEqual(len(gw.calls), 1)
+        method, url, headers, body = gw.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertTrue(url.endswith("/api/profiles"))
+        self.assertEqual(gw.scopes, [(None, "native-profile-create")])
+        sent = json.loads(body)
+        self.assertEqual(sent["name"], "triage")
+        self.assertEqual(sent["description"], "分拣邮件")
+        self.assertEqual(sent["clone_from"], "default")
+        self.assertFalse(sent["no_skills"])
+        self.assertTrue(sent["share_auth"])
+        self.assertEqual(sent["soul"], "soul\nbody\n")
+        self.assertEqual(sent["provider"], "agnes-ai")
+        self.assertEqual(sent["model"], "m1")
+        self.assertEqual(configured[0][0], "triage")
+        bots = configured[0][1]["hermes-bots"]
+        self.assertEqual(bots["title"], "Triage")
+        self.assertEqual(bots["color"], "#4f7cff")
+        self.assertEqual(bots["shape"], "circle")
+
+    def test_create_without_optional_fields(self):
+        gw = ScopedGateway([(200, {"ok": True, "name": "fresh"})])
+        configured = []
+        result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_CREATE,
+                             {"name": "fresh", "clone_from": "", "share_auth": False},
+                             http=gw.http, mint_scoped=gw.mint_scoped,
+                             configure=lambda n, u: configured.append((n, u)))
+        body = json.loads(gw.calls[0][3])
+        self.assertEqual(body, {"name": "fresh", "no_skills": False, "share_auth": False})
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["ui_meta_applied"])
+        self.assertEqual(configured, [], "没填显示名/颜色就不写 ui_meta")
+
+    def test_create_ui_meta_failure_does_not_fail_creation(self):
+        gw = ScopedGateway([(200, {"ok": True, "name": "triage"})])
+
+        def fail(name, ui_meta):
+            raise da.DesktopApiError("GATEWAY_WS_REFUSED", "ws down")
+
+        result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_CREATE,
+                             {"name": "triage", "display_name": "T"}, http=gw.http,
+                             mint_scoped=gw.mint_scoped, configure=fail)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["ui_meta_applied"])
+        self.assertEqual(result["ui_meta_error"], "ws down")
+
+    def test_create_validates_before_http(self):
+        gw = ScopedGateway([])
+        cases = [
+            {"name": "Bad Name"},
+            {"name": "ok", "color": "blue"},
+            {"name": "ok", "provider": "p"},
+            {"name": "ok", "model": "m"},
+            {"name": "ok", "clone_from": "../x"},
+        ]
+        for params in cases:
+            with self.assertRaises(da.DesktopApiError) as ctx:
+                da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_CREATE, params,
+                            http=gw.http, mint_scoped=gw.mint_scoped)
+            self.assertEqual(ctx.exception.code, "BAD_ARG", params)
+        self.assertEqual(gw.calls, [])
+
+
+class ProfileUpdateTests(unittest.TestCase):
+    def _row(self):
+        return {"profiles": [{"name": "work", "ui_meta": {"hermes-bots": {
+            "shape": "circle", "imageKind": "shape", "color": "#000000", "created": 1}}}]}
+
+    def test_update_applies_sections_independently_and_merges_ui_meta(self):
+        gw = ScopedGateway([
+            (200, self._row()),
+            (200, {"ok": True}),
+            (200, {"ok": True}),
+            (200, {"ok": True, "provider": "agnes-ai", "model": "m2"}),
+        ])
+        configured = []
+
+        def configure(name, ui_meta):
+            configured.append((name, ui_meta))
+            return {"ok": True}
+
+        result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_UPDATE, {
+            "name": "work", "display_name": "工作", "color": "#4f7cff",
+            "description": "new desc", "soul": "new soul\n",
+            "provider": "agnes-ai", "model": "m2",
+        }, http=gw.http, mint_scoped=gw.mint_scoped, configure=configure)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["updated"], ["ui_meta", "description", "soul", "model"])
+        self.assertEqual(result["errors"], {})
+        self.assertEqual(len(configured), 1)
+        bots = configured[0][1]["hermes-bots"]
+        self.assertEqual(bots["title"], "工作")
+        self.assertEqual(bots["color"], "#4f7cff")
+        self.assertEqual(bots["shape"], "circle", "合并保留桌面端已有的头像字段")
+        self.assertEqual(bots["created"], 1)
+        # REST 写都按 work 取票且行级作用域一致
+        self.assertEqual(gw.scopes, [
+            (None, "native-http"),
+            ("work", "native-http"),
+            ("work", "native-http"),
+            ("work", "native-http"),
+        ])
+        self.assertEqual([c[0] for c in gw.calls[1:]], ["PUT", "PUT", "PUT"])
+        self.assertTrue(gw.calls[1][1].endswith("/api/profiles/work/description"))
+        self.assertEqual(json.loads(gw.calls[1][3]), {"description": "new desc"})
+        self.assertTrue(gw.calls[2][1].endswith("/api/profiles/work/soul"))
+        self.assertEqual(json.loads(gw.calls[2][3]), {"content": "new soul\n"})
+        self.assertTrue(gw.calls[3][1].endswith("/api/profiles/work/model"))
+        self.assertEqual(json.loads(gw.calls[3][3]), {"provider": "agnes-ai", "model": "m2"})
+
+    def test_update_reports_partial_failures_without_hiding_others(self):
+        gw = ScopedGateway([(200, self._row()), (200, {"ok": True})])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_UPDATE,
+                             {"name": "work", "display_name": "W", "description": "d"},
+                             http=gw.http, mint_scoped=gw.mint_scoped,
+                             configure=mock.Mock(side_effect=RuntimeError("ws down")))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["updated"], ["description"])
+        self.assertIn("ui_meta", result["errors"])
+        self.assertIn("ws down", result["errors"]["ui_meta"])
+
+    def test_update_requires_at_least_one_field(self):
+        gw = ScopedGateway([])
+        with self.assertRaises(da.DesktopApiError) as ctx:
+            da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_UPDATE, {"name": "work"},
+                        http=gw.http, mint_scoped=gw.mint_scoped)
+        self.assertEqual(ctx.exception.code, "BAD_ARG")
+
+
+class ProfileDeleteTests(unittest.TestCase):
+    def test_default_profile_cannot_be_deleted(self):
+        gw = ScopedGateway([])
+        with self.assertRaises(da.DesktopApiError) as ctx:
+            da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_DELETE, {"name": "default"},
+                        http=gw.http, mint_scoped=gw.mint_scoped)
+        self.assertEqual(ctx.exception.code, "BAD_ARG")
+        self.assertEqual(gw.calls, [])
+
+    def test_delete_uses_registry_ticket_bound_to_target(self):
+        gw = ScopedGateway([(200, {"ok": True, "path": "/home/u/.hermes/profiles/work"})])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_DELETE, {"name": "work"},
+                             http=gw.http, mint_scoped=gw.mint_scoped)
+        self.assertEqual(result, {"ok": True, "name": "work"})
+        method, url, _, body = gw.calls[0]
+        self.assertEqual(method, "DELETE")
+        self.assertTrue(url.endswith("/api/profiles/work"))
+        self.assertIsNone(body)
+        self.assertEqual(gw.scopes, [("work", "native-profile-registry")])
+
+    def test_delete_reports_settlement_pending(self):
+        gw = ScopedGateway([(200, {"ok": True, "settlement_pending": True})])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_DELETE, {"name": "work"},
+                             http=gw.http, mint_scoped=gw.mint_scoped)
+        self.assertTrue(result["settlement_pending"])
+
+
+class ProfileToggleTests(unittest.TestCase):
+    def test_skill_toggle_scoped_to_target_profile(self):
+        gw = ScopedGateway([(200, {"ok": True})])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_SKILL,
+                             {"name": "work", "skill": "apple-notes", "enabled": False},
+                             http=gw.http, mint_scoped=gw.mint_scoped)
+        self.assertEqual(result, {"ok": True, "name": "work", "skill": "apple-notes",
+                                  "enabled": False})
+        method, url, _, body = gw.calls[0]
+        self.assertEqual(method, "PUT")
+        self.assertTrue(url.startswith("http://h/api/skills/toggle?"))
+        self.assertEqual(q(url).get("profile"), ["work"])
+        self.assertEqual(json.loads(body), {"name": "apple-notes", "enabled": False})
+        self.assertEqual(gw.scopes, [("work", "native-http")])
+
+    def test_toolset_toggle_scoped_to_target_profile(self):
+        gw = ScopedGateway([(200, {"ok": True})])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_TOOLSET,
+                             {"name": "work", "toolset": "web", "enabled": True},
+                             http=gw.http, mint_scoped=gw.mint_scoped)
+        self.assertTrue(result["ok"])
+        method, url, _, body = gw.calls[0]
+        self.assertEqual(method, "PUT")
+        self.assertTrue(url.startswith("http://h/api/tools/toolsets/web?"))
+        self.assertEqual(q(url).get("profile"), ["work"])
+        self.assertEqual(json.loads(body), {"enabled": True})
+
+    def test_toggle_requires_bool_enabled(self):
+        gw = ScopedGateway([])
+        for method in (da.METHOD_PROFILE_SKILL, da.METHOD_PROFILE_TOOLSET):
+            with self.assertRaises(da.DesktopApiError) as ctx:
+                da.dispatch("http://h", gw.mint, method,
+                            {"name": "work", "skill": "x", "toolset": "web", "enabled": "yes"},
+                            http=gw.http, mint_scoped=gw.mint_scoped)
+            self.assertEqual(ctx.exception.code, "BAD_ARG")
+
+
 class ErrorFrameTests(unittest.TestCase):
     def test_error_frame_shape(self):
         frame = da.error_frame("rpc-1", "UPSTREAM_REFUSED", "主机拒绝了请求",
@@ -342,3 +772,38 @@ class ErrorFrameTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TimeoutAwareGateway(ScopedGateway):
+    """记录每次 HTTP 调用传入的超时（新建 profile 要等网关预置默认插件，不能按 15s 掐断）。"""
+
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.timeouts = []
+
+    def http(self, method, url, headers, body, timeout=None):
+        self.timeouts.append(timeout)
+        return super().http(method, url, headers, body)
+
+
+class ProfileTimeoutTests(unittest.TestCase):
+    def test_create_and_delete_use_dedicated_timeouts(self):
+        gw = TimeoutAwareGateway([(200, {"ok": True, "name": "fresh"})])
+        da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_CREATE, {"name": "fresh"},
+                    http=gw.http, mint_scoped=gw.mint_scoped,
+                    configure=lambda name, ui_meta: {})
+        self.assertEqual(gw.timeouts, [da.PROFILE_CREATE_TIMEOUT])
+        self.assertGreaterEqual(da.PROFILE_CREATE_TIMEOUT, 150.0)
+
+        gw2 = TimeoutAwareGateway([(200, {"ok": True, "name": "gone"})])
+        da.dispatch("http://h", gw2.mint, da.METHOD_PROFILE_DELETE, {"name": "gone"},
+                    http=gw2.http, mint_scoped=gw2.mint_scoped)
+        self.assertEqual(gw2.timeouts, [da.PROFILE_DELETE_TIMEOUT])
+
+    def test_four_argument_fake_still_works(self):
+        # 测试替身 / 旧调用方只实现 4 参 http：超时参数回落，不改变行为。
+        gw = ScopedGateway([(200, {"ok": True, "name": "fresh"})])
+        result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILE_CREATE, {"name": "fresh"},
+                             http=gw.http, mint_scoped=gw.mint_scoped,
+                             configure=lambda name, ui_meta: {})
+        self.assertTrue(result["ok"])

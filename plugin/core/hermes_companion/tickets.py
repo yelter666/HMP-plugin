@@ -126,8 +126,14 @@ class TicketBroker:
                 proc.kill()
 
     # ---- 取票 ----
-    def mint(self, purpose: str = TICKET_PURPOSE_HTTP) -> Ticket:
-        """换一张票据。票据明文只交给调用方（桥自己），不进返回值以外的任何地方。"""
+    def mint(self, purpose: str = TICKET_PURPOSE_HTTP, *,
+             profile: str | None = None) -> Ticket:
+        """换一张票据。票据明文只交给调用方（桥自己），不进返回值以外的任何地方。
+
+        ``profile`` 为同网关上的另一个 profile 取票（``?profile=<name>`` 路由 /
+        该 profile 的 ``/api/profiles/{name}/*``）。不传则沿用构造时的默认 profile。
+        目标 profile 必须被运行中的网关服务，否则上游回 ``profile_not_served``。
+        """
         with self._lock:
             self.ensure()
             proc = self._proc
@@ -137,8 +143,9 @@ class TicketBroker:
             self._seq += 1
             request_id = f"t{self._seq}"
             payload: dict = {"id": request_id, "purpose": purpose}
-            if self.profile:
-                payload["profile"] = self.profile
+            target = profile or self.profile
+            if target:
+                payload["profile"] = target
             try:
                 proc.stdin.write(json.dumps(payload) + "\n")
                 proc.stdin.flush()
@@ -160,11 +167,11 @@ class TicketBroker:
             ttl = float(data.get("expires_in") or 30)
             return Ticket(value=data["ticket"], purpose=purpose, expires_at=time.time() + ttl)
 
-    def mint_http(self) -> Ticket:
-        return self.mint(TICKET_PURPOSE_HTTP)
+    def mint_http(self, profile: str | None = None) -> Ticket:
+        return self.mint(TICKET_PURPOSE_HTTP, profile=profile)
 
-    def mint_ws(self) -> Ticket:
-        return self.mint(TICKET_PURPOSE_WS)
+    def mint_ws(self, profile: str | None = None) -> Ticket:
+        return self.mint(TICKET_PURPOSE_WS, profile=profile)
 
     # ---- 便捷：attach 模式（一次性，适合 CLI 首次探测）----
     def attach(self) -> dict:

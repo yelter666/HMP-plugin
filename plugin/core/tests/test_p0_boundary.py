@@ -225,14 +225,14 @@ class DeleteAndCloseBoundary(unittest.TestCase):
     def setUp(self) -> None:
         self.policy = RpcPolicy()
 
-    def test_only_session_id_survives(self):
+    def test_only_session_id_and_profile_survive(self):
         for method in ("session.close", "session.delete"):
             verdict, out = call(self.policy, method, {
                 "session_id": "stored-1", "profile": "other", "sessions_dir": "/tmp/x",
                 "force": True,
             })
             self.assertTrue(verdict.forward, method)
-            self.assertEqual(set(out["params"]), {"session_id"}, method)
+            self.assertEqual(set(out["params"]), {"session_id", "profile"}, method)
 
     def test_blank_session_id_is_refused(self):
         for method in ("session.close", "session.delete"):

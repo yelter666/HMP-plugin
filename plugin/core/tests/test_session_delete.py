@@ -29,6 +29,7 @@ class DeleteUrlTests(unittest.TestCase):
 class DeleteCallTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
+        self.minted = []
         self.tickets = iter(["tk-get", "tk-delete"])
 
     def http(self, responses):
@@ -40,7 +41,8 @@ class DeleteCallTests(unittest.TestCase):
             return next(it)
         return call
 
-    def mint(self):
+    def mint(self, profile=None):
+        self.minted.append(profile)
         return next(self.tickets)
 
     def test_success_gets_revision_then_deletes_with_identity(self):
@@ -95,6 +97,39 @@ class DeleteCallTests(unittest.TestCase):
         with self.assertRaises(sd.SessionDeleteError):
             sd.delete_session("http://h", self.mint, "", http=self.http([]))
         self.assertEqual(self.calls, [], "参数不合法时不应发出任何 HTTP")
+
+
+class ProfileScopeTests(unittest.TestCase):
+    def test_profile_added_to_both_detail_and_delete_with_scoped_tickets(self):
+        calls, minted = [], []
+
+        def http(method, url, headers, body):
+            calls.append((method, url, headers))
+            if method == "GET":
+                return 200, {"runtime_revision": 4, "runtime_generation": 2, "profile_name": "agent"}
+            return 200, {"ok": True, "deleted_ids": ["local-a"]}
+
+        tickets = iter(["tk-get", "tk-delete"])
+
+        def mint(profile=None):
+            minted.append(profile)
+            return next(tickets)
+
+        sd.delete_session("http://h", mint, "local-a", http=http, request_id="rid", profile="agent")
+        import urllib.parse
+        for method, url, headers in calls:
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            self.assertEqual(query.get("profile"), ["agent"], method)
+        self.assertEqual([c[0] for c in calls], ["GET", "DELETE"])
+        self.assertEqual(minted, ["agent", "agent"], "详情与删除两张票都按同一 profile 取")
+        self.assertEqual(calls[0][2][sd.HEADER], "tk-get")
+        self.assertEqual(calls[1][2][sd.HEADER], "tk-delete")
+
+    def test_default_profile_omits_query_and_uses_default_ticket(self):
+        self.assertEqual(sd.delete_url("http://h", "s1"), "http://h/api/sessions/s1")
+        self.assertEqual(sd.delete_url("http://h", "s1", profile=None),
+                         "http://h/api/sessions/s1")
+        self.assertIn("?profile=agent", sd.delete_url("http://h", "s1", profile="agent"))
 
 
 class ErrorFrameTests(unittest.TestCase):

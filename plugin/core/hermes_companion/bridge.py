@@ -51,11 +51,12 @@ from .devices import DeviceRegistry
 from .provision import is_edge_request
 from .hosts.base import HostAdapter
 from .pairing import PairingError, PairingPool
-from .proxy import RpcPolicy, Stats
+from .proxy import ArgError, RpcPolicy, Stats, _profile_param
 from .sessions import LiveSession, SessionHub
 from .tickets import TicketBroker, TicketError
 from . import workspace
 from . import session_delete
+from . import profile_ws
 from . import desktop_api
 from .uplink import UpstreamLink
 from .wsproto import (
@@ -634,18 +635,27 @@ class _Handler(BaseHTTPRequestHandler):
                               state: BridgeState) -> bool:
         """用 native-http 票据代发 REST 删除；任何失败都回 JSON-RPC error 而非透传。"""
         session_id = params.get("session_id")
-        # 与 proxy 的 session-id-only 净化一致：别把 profile / sessions_dir 透给 REST。
+        # 与 proxy 的净化一致：profile 只接受形状合法的名字（非默认智能体的会话
+        # 在独立会话库里，必须带 profile 才找得到）；sessions_dir 等一律不透给 REST。
         if not isinstance(session_id, str) or not session_id or len(session_id) > 128:
             conn.send_text(json.dumps(session_delete.error_frame(
                 msg_id, "BRIDGE_BAD_ARG", "session_id 无效", "session.delete"), ensure_ascii=False))
             state.stats.inc("denied")
             return True
         try:
+            profile = _profile_param(params.get("profile"))
+        except ArgError as exc:
+            conn.send_text(json.dumps(session_delete.error_frame(
+                msg_id, exc.code, exc.message, "session.delete"), ensure_ascii=False))
+            state.stats.inc("denied")
+            return True
+        try:
             endpoint = state.broker.ensure()
             result = session_delete.delete_session(
                 endpoint.api_origin,
-                lambda: state.broker.mint_http().value,
-                session_id)
+                lambda p: state.broker.mint_http(p).value,
+                session_id,
+                profile=profile)
             frame: dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id, "result": result}
         except session_delete.SessionDeleteError as exc:
             frame = session_delete.error_frame(msg_id, exc.code, exc.message, "session.delete")
@@ -665,7 +675,18 @@ class _Handler(BaseHTTPRequestHandler):
             result = desktop_api.dispatch(
                 endpoint.api_origin,
                 lambda: state.broker.mint_http().value,
-                method, params)
+                method, params,
+                # 读其它 profile 的属性要按目标 profile 取票（native-http 票据的
+                # profile 作用域）；创建用 native-profile-create，删除用
+                # native-profile-registry（桥内 mint(purpose, profile=…)）。
+                mint_scoped=lambda profile, purpose="native-http": state.broker.mint(
+                    purpose, profile=profile).value,
+                # 显示名称/颜色落在 profile.yaml 的 ui_meta，只有 WS `profiles.configure`
+                # 能写；每次新开一条短 WS 连接（见 profile_ws.py）。
+                configure=lambda name, ui_meta: profile_ws.configure_profile(
+                    endpoint.ws_url,
+                    lambda: state.broker.mint("interactive").value,
+                    name, ui_meta))
             frame: dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id, "result": result}
         except desktop_api.DesktopApiError as exc:
             frame = desktop_api.error_frame(msg_id, exc.code, exc.message, method)

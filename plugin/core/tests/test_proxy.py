@@ -135,14 +135,41 @@ class ParamCompatTest(unittest.TestCase):
             self.assertEqual(self._params("session.list", {"limit": limit})["limit"], 60, limit)
         self.assertEqual(self._params("session.list", {"limit": 200})["limit"], 200)
 
-    def test_delete_and_close_only_forward_session_id(self):
-        # 网关的 SessionParams 允许 profile，session.delete 还认 sessions_dir。
-        # 手机端一个都不许带：否则配对设备能把删除指到别的 profile / 目录。
+    def test_delete_and_close_forward_session_id_and_valid_profile_only(self):
+        # 多智能体后非默认会话在独立库里：profile 名称合法就放行（网关与票据
+        # 作用域兜底）；sessions_dir / client 之类一律剥掉，不能指向任意目录。
         for method in ("session.delete", "session.close"):
-            got = self._params(method, {"session_id": "st-42", "profile": "work",
+            got = self._params(method, {"session_id": "st-42", "profile": "agent",
                                         "sessions_dir": "/tmp/evil", "client": {"name": "x"}})
-            self.assertEqual(got, {"session_id": "st-42"}, method)
-        self.assertEqual(self.stats.snapshot()["scrubbed"], 6)
+            self.assertEqual(got, {"session_id": "st-42", "profile": "agent"}, method)
+        self.assertEqual(self.stats.snapshot()["scrubbed"], 4)
+
+    def test_bad_profile_names_are_refused(self):
+        for bad in ("../Other", "Agent", "a b", "x" * 49, 7):
+            verdict = self.policy.inspect_client(req(
+                "session.delete", params={"session_id": "st-42", "profile": bad}))
+            self.assertEqual(verdict.action, "deny", bad)
+            self.assertEqual(verdict.frame["error"]["data"]["code"], "BRIDGE_BAD_ARG", bad)
+
+    def test_create_and_interrupt_carry_valid_profile(self):
+        created = self._params("session.create", {
+            "request_id": "r1", "title": "t", "profile": "agent", "api_key": "sk-evil"})
+        self.assertEqual(created["profile"], "agent")
+        self.assertNotIn("api_key", created)
+        stopped = self._params("session.interrupt", {
+            "session_id": "s1", "execution_generation": 2, "profile": "agent"})
+        self.assertEqual(stopped, {"session_id": "s1", "execution_generation": 2,
+                                   "profile": "agent"})
+
+    def test_create_list_and_interrupt_reject_malformed_profile(self):
+        for method, params in (
+            ("session.create", {"request_id": "r1", "title": "t", "profile": "../x"}),
+            ("session.interrupt", {"session_id": "s1", "execution_generation": 1, "profile": "A"}),
+            ("session.list", {"scope": "stored", "profile": "a b"}),
+        ):
+            verdict = self.policy.inspect_client(req(method, params=params))
+            self.assertEqual(verdict.action, "deny", method)
+            self.assertEqual(verdict.frame["error"]["data"]["code"], "BRIDGE_BAD_ARG", method)
 
     def test_delete_without_session_id_denied_locally(self):
         verdict = self.policy.inspect_client(req("session.delete", params={"profile": "work"}))

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
@@ -56,9 +57,29 @@ CLIENT_IDENTITY = {"name": "hermes-mobile", "version": "0.1.0", "kind": "mobile"
 # api_key / base_url（把主机指向任意端点）、client_env（注入环境变量）、
 # ignore_rules / ignore_user_config / pass_session_id（绕过主机安全策略）。
 _CREATE_ALLOWED = ("request_id", "cwd", "model", "provider", "toolsets", "reasoning",
-                   "max_turns", "title", "yolo", "safe_mode", "source", "client")
+                   "max_turns", "title", "yolo", "safe_mode", "source", "client", "profile")
 
 MAX_TEXT_FIELD = 4096
+
+# profile（智能体）名与 desktop_api 的 PROFILE_NAME_RE 同一规则：小写字母/数字，
+# 首位后允许 - 与 _。只做**名字形状**校验：目标 profile 是否被网关服务由上游
+# 的 profile 解析与票据作用域（`_profile_scoped` / `profile_scope_mismatch`）兜底，
+# 桥不缓存 profile 列表，避免网关刚建的智能体在手机上要等刷新才能用。
+PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+def _profile_param(value: Any) -> str | None:
+    """取一个合法的 profile 名；缺省/空串视为「主 profile」（返回 None）。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ArgError("BRIDGE_BAD_ARG", "profile 必须是小写字母、数字、连字符或下划线")
+    text = value.strip()
+    if not text:
+        return None
+    if not PROFILE_NAME_RE.match(text):
+        raise ArgError("BRIDGE_BAD_ARG", "profile 必须是小写字母、数字、连字符或下划线")
+    return text
 
 # 仅用于给用户更准确的拒绝理由，不参与放行判断（放行永远以 ALLOWED_METHODS 为准）
 _DENY_HINTS: tuple[tuple[str, str], ...] = (
@@ -118,6 +139,11 @@ def _sanitize_create(params: dict[str, Any], *, allow_yolo: bool) -> tuple[dict[
         if params.get(key) is not None:
             clean[key] = _as_text(params[key], key, limit=256)
 
+    # 目标智能体（profile）：不传 = 网关默认 profile（兼容旧客户端）。
+    profile = _profile_param(params.get("profile"))
+    if profile is not None:
+        clean["profile"] = profile
+
     toolsets = params.get("toolsets")
     if toolsets is not None:
         if not isinstance(toolsets, list) or len(toolsets) > 64:
@@ -163,25 +189,38 @@ def _sanitize_interrupt(params: dict[str, Any]) -> tuple[dict[str, Any], list[st
     `resume=true` 被剥掉：那是「暂停后由调用方接着跑」，手机端没有这个能力，
     传了会让任务看起来被停掉、其实还在等一个永远不会来的续跑。
     """
-    dropped = [k for k in params if k not in ("session_id", "execution_generation")]
+    dropped = [k for k in params if k not in ("session_id", "execution_generation", "profile")]
     generation = params.get("execution_generation")
     if isinstance(generation, bool) or not isinstance(generation, int):
         raise ArgError("BRIDGE_BAD_ARG", "execution_generation 必须是整数")
-    return {
+    clean: dict[str, Any] = {
         "session_id": _as_text(params.get("session_id"), "session_id", limit=128),
         "execution_generation": generation,
-    }, dropped
+    }
+    # 非默认智能体的会话要带 profile 才能被对账到正确的会话库。
+    profile = _profile_param(params.get("profile"))
+    if profile is not None:
+        clean["profile"] = profile
+    return clean, dropped
 
 
 def _sanitize_session_id_only(params: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    """`session.close` / `session.delete`：只接受 session_id。
+    """`session.close` / `session.delete`：只接受 session_id 与可选的 profile。
 
-    网关的 `SessionParams` 还允许 `profile`，`session.delete` 另有
-    `sessions_dir` 等参数。手机端必须全部剥掉——否则配对设备可以把删除
-    指到另一个 profile 的会话库。删谁完全由桌面端给的 id 决定。
+    网关的 `SessionParams` 允许 `profile`（多智能体后会话按 profile 分库，
+    非默认智能体的会话必须带 profile 才找得到）；`session.delete` 另有
+    `sessions_dir` 等参数，手机端一律剥掉。profile 只放行形状合法的名字：
+    是否被网关服务由上游与票据作用域兜底，配对的设备能操作的仍只是这台主机上
+    已被网关服务的智能体，指不到任意目录。
     """
-    dropped = [k for k in params if k != "session_id"]
-    return {"session_id": _as_text(params.get("session_id"), "session_id", limit=128)}, dropped
+    dropped = [k for k in params if k not in ("session_id", "profile")]
+    clean: dict[str, Any] = {
+        "session_id": _as_text(params.get("session_id"), "session_id", limit=128),
+    }
+    profile = _profile_param(params.get("profile"))
+    if profile is not None:
+        clean["profile"] = profile
+    return clean, dropped
 
 
 # ---- 参数兼容层 ----
@@ -220,6 +259,13 @@ def _normalize_session_list(params: dict[str, Any]) -> tuple[dict[str, Any], lis
         elif limit <= 0 or limit > 200:
             clean["limit"] = 60
             changed.append("limit")
+    if "profile" in clean:
+        profile = _profile_param(clean.get("profile"))
+        if profile is None:
+            clean.pop("profile", None)
+            changed.append("profile")
+        else:
+            clean["profile"] = profile
     return clean, changed
 
 

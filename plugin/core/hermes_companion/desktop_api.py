@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -46,13 +47,26 @@ METHOD_ROUTINES = "desktop.routines"
 METHOD_ROUTINE_RUNS = "desktop.routine.runs"
 METHOD_ROUTINE_ACTION = "desktop.routine.action"
 METHOD_ROUTINE_CREATE = "desktop.routine.create"
+METHOD_ROUTINE_UPDATE = "desktop.routine.update"
 METHOD_LIBRARY = "desktop.library"
+METHOD_PROFILE = "desktop.profile"
+METHOD_PROFILE_CREATE = "desktop.profile.create"
+METHOD_PROFILE_UPDATE = "desktop.profile.update"
+METHOD_PROFILE_DELETE = "desktop.profile.delete"
+METHOD_PROFILE_SKILL = "desktop.profile.skill"
+METHOD_PROFILE_TOOLSET = "desktop.profile.toolset"
+# 按智能体列会话（REST `/api/sessions?profile=…`）：多智能体后移动端任务列表的
+# stored 来源。WS `session.list` 的 stored 作用域对非默认 profile 实测恒为空。
+METHOD_SESSIONS = "desktop.sessions"
 
 METHODS: tuple[str, ...] = (
     METHOD_PROFILES, METHOD_MARKET, METHOD_MARKET_SEARCH, METHOD_MARKET_TOGGLE,
     METHOD_MARKET_INSTALL, METHOD_MARKET_UNINSTALL, METHOD_ROUTINES,
     METHOD_ROUTINE_RUNS, METHOD_ROUTINE_ACTION, METHOD_ROUTINE_CREATE,
-    METHOD_LIBRARY,
+    METHOD_ROUTINE_UPDATE,
+    METHOD_LIBRARY, METHOD_PROFILE, METHOD_PROFILE_CREATE, METHOD_PROFILE_UPDATE,
+    METHOD_PROFILE_DELETE, METHOD_PROFILE_SKILL, METHOD_PROFILE_TOOLSET,
+    METHOD_SESSIONS,
 )
 
 # 资源库一次最多看多少条会话 / 最终回多少条产物。
@@ -73,12 +87,35 @@ MCP_FIELDS = ("name", "description", "enabled", "transport", "url", "command",
 JOB_FIELDS = ("id", "name", "prompt", "skills", "model", "provider", "schedule",
               "schedule_display", "repeat", "enabled", "state", "paused_at",
               "paused_reason", "created_at", "next_run_at", "last_run_at",
-              "last_status", "last_error", "deliver", "no_agent", "profile",
-              "profile_name")
+              "last_status", "last_error", "deliver", "no_agent", "script",
+              "profile", "profile_name", "catch_up", "context_from")
+# 例行任务编辑窗允许写入的字段（对应桌面端编辑抽屉；其余字段一律拒绝）。
+ROUTINE_UPDATE_FIELDS = frozenset({
+    "name", "prompt", "schedule", "deliver", "model", "provider",
+    "catch_up", "repeat", "context_from",
+})
 BLUEPRINT_FIELDS = ("key", "title", "description", "category", "tags", "fields",
                     "schedule", "scheduleHuman", "prefill", "command", "source", "plugin")
 TARGET_FIELDS = ("id", "name")
 RUN_DROP = ("messages", "transcript")
+# 会话列表行只带移动端列表要用的字段（REST 行有 60+ 列，整行塞进 WS 帧太重）。
+SESSION_LIST_FIELDS = ("id", "title", "display_name", "preview", "model", "cwd", "source",
+                       "message_count", "started_at", "last_activity_at", "last_active",
+                       "updated_at", "archived", "hidden", "pinned", "profile_name",
+                       "runtime_revision", "runtime_generation")
+# 智能体属性（详情页）用的裁剪字段：与桌面端「它是谁 / 它如何思考 / 它能用什么 / 它如何自主工作」对齐。
+TOOLSET_FIELDS = ("name", "label", "description", "enabled", "available", "configured", "tools")
+AGENT_JOB_FIELDS = ("id", "name", "schedule", "schedule_display", "enabled", "state",
+                    "next_run_at", "last_run_at", "last_status", "last_error", "deliver")
+PLATFORM_FIELDS = ("id", "name", "enabled", "configured", "home_channel", "state")
+MODEL_PROVIDER_FIELDS = ("slug", "name", "is_current", "authenticated", "models")
+USAGE_FIELDS = ("total_input", "total_output", "total_cache_read", "total_reasoning",
+                "total_estimated_cost", "total_actual_cost", "total_sessions", "total_api_calls")
+PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+# 全新 profile 的创建会让网关预置默认插件（网关侧超时 120s），HTTP 客户端不能按 15s 掐断。
+PROFILE_CREATE_TIMEOUT = 180.0
+PROFILE_DELETE_TIMEOUT = 30.0
+COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 ROUTINE_ACTIONS = {
     "pause": "POST",
@@ -110,14 +147,18 @@ def error_frame(msg_id: Any, code: str, message: str, method: str) -> dict[str, 
 
 HttpCall = Callable[[str, str, dict[str, str], bytes | None], tuple[int, Any]]
 MintTicket = Callable[[], str]
+# mint_scoped(profile | None, purpose) -> ticket：按目标 profile / 用途取票（native-http /
+# native-profile-create / native-profile-registry）。桥在 bridge.py 里接 TicketBroker.mint。
+ProfileMint = Callable[[str | None, str], str]
+ConfigureFn = Callable[[str, dict[str, Any]], Any]
 
 
 def urllib_call(method: str, url: str, headers: dict[str, str],
-                body: bytes | None) -> tuple[int, Any]:
+                body: bytes | None, timeout: float = 15.0) -> tuple[int, Any]:
     req = urllib.request.Request(url, data=body, method=method,
                                  headers={"User-Agent": USER_AGENT, **headers})
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
             return resp.status, (json.loads(raw) if raw else {})
     except urllib.error.HTTPError as exc:
@@ -155,16 +196,25 @@ class _Client:
     """一次操作一个客户端：现取票、现发请求，票据不跨请求复用。"""
 
     def __init__(self, api_origin: str, mint_ticket: MintTicket,
-                 http: HttpCall = urllib_call) -> None:
+                 http: HttpCall = urllib_call, *,
+                 mint_scoped: "ProfileMint | None" = None) -> None:
         self.origin = (api_origin or "").rstrip("/")
         self.mint_ticket = mint_ticket
         self.http = http
+        self.mint_scoped = mint_scoped
         self.profile: str | None = None
+
+    def _ticket(self, scope: str | None, purpose: str) -> str:
+        if self.mint_scoped is not None:
+            return self.mint_scoped(scope, purpose)
+        return self.mint_ticket()
 
     def request(self, method: str, path: str,
                 params: dict[str, Any] | None = None,
                 body: dict[str, Any] | None = None,
-                *, allow_404: bool = False) -> Any:
+                *, allow_404: bool = False,
+                scope: str | None = None, purpose: str = "native-http",
+                timeout: float | None = None) -> Any:
         if not self.origin:
             raise DesktopApiError("GATEWAY_UNAVAILABLE", "网关未就绪，请稍后重试")
         url = self.origin + path
@@ -172,12 +222,19 @@ class _Client:
             query = {k: v for k, v in params.items() if v is not None}
             if query:
                 url += "?" + urllib.parse.urlencode(query)
-        headers = {HEADER: self.mint_ticket()}
+        headers = {HEADER: self._ticket(scope, purpose)}
         data: bytes | None = None
         if body is not None:
             headers["Content-Type"] = "application/json"
             data = json.dumps(body, ensure_ascii=False).encode()
-        status, payload = self.http(method, url, headers, data)
+        if timeout is not None:
+            try:
+                status, payload = self.http(method, url, headers, data, timeout=timeout)
+            except TypeError:
+                # 测试替身只实现 4 参调用：退回默认超时，不影响断言语义。
+                status, payload = self.http(method, url, headers, data)
+        else:
+            status, payload = self.http(method, url, headers, data)
         if 200 <= status < 300:
             return payload
         if allow_404 and status == 404:
@@ -185,8 +242,8 @@ class _Client:
         raise DesktopApiError("UPSTREAM_REFUSED", f"主机拒绝了请求：{_detail_text(payload, status)}")
 
     def get(self, path: str, params: dict[str, Any] | None = None,
-            *, allow_404: bool = False) -> Any:
-        return self.request("GET", path, params, None, allow_404=allow_404)
+            *, allow_404: bool = False, scope: str | None = None) -> Any:
+        return self.request("GET", path, params, None, allow_404=allow_404, scope=scope)
 
     def resolve_profile(self, explicit: Any = None) -> str:
         if isinstance(explicit, str) and explicit.strip() and len(explicit.strip()) <= 64:
@@ -378,7 +435,7 @@ def routines(api_origin: str, mint_ticket: MintTicket, params: dict[str, Any] | 
     client = _Client(api_origin, mint_ticket, http)
     profile = client.resolve_profile()
     q = {"profile": profile}
-    jobs = [_pick(j, JOB_FIELDS) for j in _rows(client.get("/api/cron/jobs", q), "jobs")]
+    jobs = [_job_row(j) for j in _rows(client.get("/api/cron/jobs", q), "jobs")]
     blueprints = [_pick(b, BLUEPRINT_FIELDS)
                   for b in _rows(client.get("/api/cron/blueprints", q), "blueprints")]
     targets = [_pick(t, TARGET_FIELDS)
@@ -425,6 +482,88 @@ def routine_action(api_origin: str, mint_ticket: MintTicket, params: dict[str, A
         path += f"/{action}"
     client.request(method, path, {"profile": profile})
     return {"ok": True, "action": action, "job_id": job_id}
+
+
+def _job_row(job: Any) -> dict[str, Any]:
+    """任务行白名单裁剪 + 派生「是否正在运行」（桌面端 isLive 同规则）。
+
+    网关的任务 JSON 里 `state` 是生命周期（scheduled/paused/completed），运行中的
+    事实在 `latest_execution.status`（claimed/running）或 `live_execution` 上；只把
+    这两个大对象裁成一个布尔值 `live`，不把执行记录整段塞进帧。
+    """
+    picked = _pick(job, JOB_FIELDS)
+    latest = job.get("latest_execution") if isinstance(job, dict) else None
+    status = latest.get("status") if isinstance(latest, dict) else ""
+    picked["live"] = status in ("claimed", "running") or bool(
+        job.get("live_execution") if isinstance(job, dict) else None)
+    return picked
+
+
+def _routine_updates(raw: Any) -> dict[str, Any]:
+    """校验编辑窗提交的 `updates`：只收白名单字段，类型不对当场拒绝。"""
+    if not isinstance(raw, dict) or not raw:
+        raise DesktopApiError("BAD_ARG", "updates 必须是非空对象")
+    unknown = sorted(set(raw) - ROUTINE_UPDATE_FIELDS)
+    if unknown:
+        raise DesktopApiError("BAD_ARG", f"不允许更新的字段：{', '.join(unknown)}")
+    out: dict[str, Any] = {}
+    if "name" in raw:
+        out["name"] = _clean_text(raw.get("name"), "name", max_len=200)
+    if "prompt" in raw:
+        prompt = _clean_text(raw.get("prompt"), "prompt", max_len=20000)
+        if not prompt:
+            raise DesktopApiError("BAD_ARG", "prompt 不能为空")
+        out["prompt"] = prompt
+    if "schedule" in raw:
+        out["schedule"] = _clean_text(raw.get("schedule"), "schedule", max_len=200, required=True)
+    if "deliver" in raw:
+        out["deliver"] = _clean_text(raw.get("deliver"), "deliver", max_len=100) or "local"
+    if "model" in raw:
+        out["model"] = _clean_text(raw.get("model"), "model", max_len=120) or None
+    if "provider" in raw:
+        out["provider"] = _clean_text(raw.get("provider"), "provider", max_len=80) or None
+    if "catch_up" in raw:
+        catch_up = raw.get("catch_up")
+        if catch_up is not None and not isinstance(catch_up, bool):
+            raise DesktopApiError("BAD_ARG", "catch_up 必须是布尔值或 null")
+        out["catch_up"] = catch_up
+    if "repeat" in raw:
+        repeat = raw.get("repeat")
+        if repeat is not None and (
+            isinstance(repeat, bool) or not isinstance(repeat, int) or repeat <= 0
+        ):
+            raise DesktopApiError("BAD_ARG", "repeat 必须是正整数或 null")
+        out["repeat"] = repeat
+    if "context_from" in raw:
+        context = raw.get("context_from")
+        if context is None:
+            out["context_from"] = None
+        elif (isinstance(context, list) and len(context) <= 10
+              and all(isinstance(item, str) for item in context)):
+            out["context_from"] = [item.strip() for item in context if item.strip()]
+        else:
+            raise DesktopApiError("BAD_ARG", "context_from 必须是字符串数组")
+    return out
+
+
+def routine_update(api_origin: str, mint_ticket: MintTicket,
+                   params: dict[str, Any] | None = None, *,
+                   http: HttpCall = urllib_call) -> dict[str, Any]:
+    """编辑例行任务：`PUT /api/cron/jobs/{job_id}?profile=<profile>`。"""
+    params = params or {}
+    job_id = _clean_name(params.get("job_id"), "job_id")
+    updates = _routine_updates(params.get("updates"))
+    client = _Client(api_origin, mint_ticket, http)
+    profile = client.resolve_profile()
+    raw = client.request("PUT", f"/api/cron/jobs/{urllib.parse.quote(job_id, safe='')}",
+                         {"profile": profile}, {"updates": updates})
+    job = raw.get("job", raw) if isinstance(raw, dict) else raw
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "updated": sorted(updates.keys()),
+        "job": _job_row(job) if isinstance(job, dict) else {},
+    }
 
 
 def routine_create(api_origin: str, mint_ticket: MintTicket, params: dict[str, Any] | None = None,
@@ -698,6 +837,361 @@ def library(api_origin: str, mint_ticket: MintTicket, params: dict[str, Any] | N
     }
 
 
+# ---------------------------------------------------------------- 智能体详情 / 新建 / 编辑 / 删除
+def _profile_name(value: Any, field: str = "name") -> str:
+    if not isinstance(value, str):
+        raise DesktopApiError("BAD_ARG", f"缺少 {field}")
+    text = value.strip()
+    if not PROFILE_NAME_RE.match(text):
+        raise DesktopApiError("BAD_ARG", f"{field} 只能用小写字母、数字、连字符或下划线")
+    return text
+
+
+def _clean_color(value: Any) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise DesktopApiError("BAD_ARG", "color 必须是 #RRGGBB")
+    text = value.strip()
+    if not text:
+        return ""
+    if not COLOR_RE.match(text):
+        raise DesktopApiError("BAD_ARG", "color 必须是 #RRGGBB")
+    return text.lower()
+
+
+def _bool_param(params: dict[str, Any], key: str, default: bool = False) -> bool:
+    value = params.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise DesktopApiError("BAD_ARG", f"{key} 必须是布尔值")
+    return value
+
+
+def _has(params: dict[str, Any], key: str) -> bool:
+    return key in params and params.get(key) is not None
+
+
+def _clean_multiline(value: Any, field: str, *, max_len: int) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise DesktopApiError("BAD_ARG", f"{field} 必须是文本")
+    if len(value) > max_len:
+        raise DesktopApiError("BAD_ARG", f"{field} 过长")
+    return value
+
+
+def _find_profile_row(client: _Client, name: str) -> dict[str, Any]:
+    listing = client.get("/api/profiles")
+    for row in _rows(listing, "profiles"):
+        if isinstance(row, dict) and row.get("name") == name:
+            return row
+    raise DesktopApiError("NOT_FOUND", f"智能体 {name} 不存在")
+
+
+def _bots_meta(row: Any) -> dict[str, Any]:
+    if not isinstance(row, dict):
+        return {}
+    ui_meta = row.get("ui_meta")
+    bots = ui_meta.get("hermes-bots") if isinstance(ui_meta, dict) else None
+    return dict(bots) if isinstance(bots, dict) else {}
+
+
+def _merge_bots(existing: dict[str, Any], display_name: str | None,
+                color: str | None) -> dict[str, Any]:
+    """合并桌面端 ``ui_meta.hermes-bots``：显示名称 -> title，颜色 -> color。
+
+    桌面端把头像/颜色/显示名存成同一个 map（shape/color/imageKind/title/created），
+    整块覆盖写。这里先读现有值再合并，避免把桌面端已有的头像字段冲掉。
+    """
+    bots = dict(existing or {})
+    if display_name is not None:
+        title = display_name.strip()
+        if title:
+            bots["title"] = title
+        else:
+            bots.pop("title", None)
+    if color is not None:
+        if color:
+            bots["color"] = color
+            bots.setdefault("shape", "circle")
+            bots.setdefault("imageKind", "shape")
+        else:
+            bots.pop("color", None)
+    bots.setdefault("created", int(time.time() * 1000))
+    return bots
+
+
+def _configure_ui(configure: ConfigureFn | None, name: str,
+                  bots: dict[str, Any]) -> None:
+    if configure is None:
+        raise DesktopApiError("GATEWAY_UNAVAILABLE", "主机不支持写入显示名称/颜色")
+    configure(name, {"hermes-bots": bots})
+
+
+def profile_detail(api_origin: str, mint_ticket: MintTicket,
+                   params: dict[str, Any] | None = None, *,
+                   http: HttpCall = urllib_call, mint_scoped: ProfileMint | None = None,
+                   configure: ConfigureFn | None = None) -> dict[str, Any]:
+    """一个智能体的全部属性（`desktop.profile`）。"""
+    params = params or {}
+    name = _profile_name(params.get("name"))
+    client = _Client(api_origin, mint_ticket, http, mint_scoped=mint_scoped)
+    row = _find_profile_row(client, name)
+    quoted = urllib.parse.quote(name, safe="")
+    q = {"profile": name}
+    soul_raw = client.get(f"/api/profiles/{quoted}/soul", scope=name)
+    soul = {
+        "name": name,
+        "content": str(soul_raw.get("content") or "") if isinstance(soul_raw, dict) else "",
+        "exists": bool(soul_raw.get("exists")) if isinstance(soul_raw, dict) else False,
+    }
+    skills = [_pick(s, SKILL_FIELDS)
+              for s in _rows(client.get("/api/skills", q, scope=name), "skills")]
+    toolsets = [_pick(t, TOOLSET_FIELDS)
+                for t in _rows(client.get("/api/tools/toolsets", q, scope=name), "toolsets")]
+    mcp = [_pick(m, MCP_FIELDS)
+           for m in _rows(client.get("/api/mcp/servers", q, scope=name), "servers")]
+    plugins = [_pick(p, PLUGIN_FIELDS)
+               for p in _rows(client.get("/api/dashboard/plugins", q, scope=name), "plugins")]
+    routines = [_pick(j, AGENT_JOB_FIELDS)
+                for j in _rows(client.get("/api/cron/jobs", q, scope=name), "jobs")]
+    memory_raw = client.get("/api/memory", q, scope=name)
+    memory: dict[str, Any] = {}
+    if isinstance(memory_raw, dict):
+        memory = _pick(memory_raw, ("active", "builtin_files"))
+        memory["providers"] = [
+            str(p.get("name") or p.get("id"))
+            for p in (memory_raw.get("providers") or [])
+            if isinstance(p, dict) and (p.get("name") or p.get("id"))
+        ]
+    usage_raw = client.get("/api/analytics/usage", q, scope=name)
+    totals_raw = usage_raw.get("totals") if isinstance(usage_raw, dict) else {}
+    usage = {
+        "totals": _pick(totals_raw if isinstance(totals_raw, dict) else {}, USAGE_FIELDS),
+        "period_days": usage_raw.get("period_days") if isinstance(usage_raw, dict) else None,
+    }
+    platforms_raw = client.get("/api/messaging/platforms", q, scope=name)
+    platforms = [_pick(p, PLATFORM_FIELDS)
+                 for p in _rows(platforms_raw, "platforms")]
+    models_raw = client.get("/api/model/options", q, scope=name)
+    providers = [_pick(p, MODEL_PROVIDER_FIELDS)
+                 for p in _rows(models_raw, "providers")]
+    return {
+        "profile": row,
+        "soul": soul,
+        "skills": skills,
+        "toolsets": toolsets,
+        "mcp_servers": mcp,
+        "plugins": plugins,
+        "routines": routines,
+        "memory": memory,
+        "usage": usage,
+        "platforms": platforms,
+        "models": {"providers": providers},
+    }
+
+
+def profile_create(api_origin: str, mint_ticket: MintTicket,
+                   params: dict[str, Any] | None = None, *,
+                   http: HttpCall = urllib_call, mint_scoped: ProfileMint | None = None,
+                   configure: ConfigureFn | None = None) -> dict[str, Any]:
+    """新建智能体：`POST /api/profiles`（native-profile-create 票）。"""
+    params = params or {}
+    name = _profile_name(params.get("name"))
+    description = _clean_text(params.get("description"), "description", max_len=600)
+    display_name = _clean_text(params.get("display_name"), "display_name", max_len=64)
+    color = _clean_color(params.get("color"))
+    clone_raw = params.get("clone_from")
+    clone_from = (_profile_name(clone_raw, "clone_from")
+                  if isinstance(clone_raw, str) and clone_raw.strip() else None)
+    no_skills = _bool_param(params, "no_skills", False)
+    share_auth = _bool_param(params, "share_auth", True)
+    soul = _clean_multiline(params.get("soul"), "soul", max_len=20000)
+    provider = _clean_text(params.get("provider"), "provider", max_len=120)
+    model = _clean_text(params.get("model"), "model", max_len=200)
+    if bool(provider) != bool(model):
+        raise DesktopApiError("BAD_ARG", "provider 与 model 需要同时填写，或都留空以继承启动时的智能体")
+    body: dict[str, Any] = {"name": name, "no_skills": no_skills, "share_auth": share_auth}
+    if description:
+        body["description"] = description
+    if clone_from:
+        body["clone_from"] = clone_from
+    if soul:
+        body["soul"] = soul
+    if provider and model:
+        body["provider"] = provider
+        body["model"] = model
+    client = _Client(api_origin, mint_ticket, http, mint_scoped=mint_scoped)
+    raw = client.request("POST", "/api/profiles", None, body,
+                         purpose="native-profile-create",
+                         timeout=PROFILE_CREATE_TIMEOUT)
+    result: dict[str, Any] = {
+        "ok": True,
+        "name": name,
+        "warnings": list(raw.get("warnings") or []) if isinstance(raw, dict) else [],
+        "model_set": bool(raw.get("model_set")) if isinstance(raw, dict) else False,
+        "ui_meta_applied": False,
+        "ui_meta_error": "",
+    }
+    if display_name or color:
+        bots = _merge_bots({}, display_name, color)
+        try:
+            _configure_ui(configure, name, bots)
+            result["ui_meta_applied"] = True
+        except Exception as exc:  # noqa: BLE001 - 已创建的 profile 不因标题/颜色失败而回滚
+            result["ui_meta_error"] = getattr(exc, "message", None) or str(exc) or "写入显示名称/颜色失败"
+    return result
+
+
+def profile_update(api_origin: str, mint_ticket: MintTicket,
+                   params: dict[str, Any] | None = None, *,
+                   http: HttpCall = urllib_call, mint_scoped: ProfileMint | None = None,
+                   configure: ConfigureFn | None = None) -> dict[str, Any]:
+    """更新一个智能体的属性：显示名称/颜色/描述/SOUL/模型。"""
+    params = params or {}
+    name = _profile_name(params.get("name"))
+    display_name = (_clean_text(params.get("display_name"), "display_name", max_len=64)
+                    if _has(params, "display_name") else None)
+    color = _clean_color(params.get("color")) if _has(params, "color") else None
+    description = (_clean_text(params.get("description"), "description", max_len=600)
+                   if _has(params, "description") else None)
+    soul = (_clean_multiline(params.get("soul"), "soul", max_len=20000)
+            if _has(params, "soul") else None)
+    provider = (_clean_text(params.get("provider"), "provider", max_len=120)
+                if _has(params, "provider") else None)
+    model = _clean_text(params.get("model"), "model", max_len=200) if _has(params, "model") else None
+    model_change = _has(params, "provider") or _has(params, "model")
+    if model_change and not (provider and model):
+        raise DesktopApiError("BAD_ARG", "provider 与 model 需要同时填写")
+    if (display_name is None and color is None and description is None
+            and soul is None and not model_change):
+        raise DesktopApiError("BAD_ARG", "没有需要更新的字段")
+
+    client = _Client(api_origin, mint_ticket, http, mint_scoped=mint_scoped)
+    quoted = urllib.parse.quote(name, safe="")
+    updated: list[str] = []
+    errors: dict[str, str] = {}
+    if display_name is not None or color is not None:
+        try:
+            row = _find_profile_row(client, name)
+            bots = _merge_bots(_bots_meta(row), display_name, color)
+            _configure_ui(configure, name, bots)
+            updated.append("ui_meta")
+        except Exception as exc:  # noqa: BLE001 - 逐项应用，单项失败不拖累其它字段
+            errors["ui_meta"] = getattr(exc, "message", None) or str(exc) or "写入显示名称/颜色失败"
+    if description is not None:
+        try:
+            client.request("PUT", f"/api/profiles/{quoted}/description", None,
+                           {"description": description}, scope=name)
+            updated.append("description")
+        except DesktopApiError as exc:
+            errors["description"] = exc.message
+    if soul is not None:
+        try:
+            client.request("PUT", f"/api/profiles/{quoted}/soul", None,
+                           {"content": soul}, scope=name)
+            updated.append("soul")
+        except DesktopApiError as exc:
+            errors["soul"] = exc.message
+    if model_change:
+        try:
+            client.request("PUT", f"/api/profiles/{quoted}/model", None,
+                           {"provider": provider, "model": model}, scope=name)
+            updated.append("model")
+        except DesktopApiError as exc:
+            errors["model"] = exc.message
+    return {"ok": not errors, "name": name, "updated": updated, "errors": errors}
+
+
+def profile_delete(api_origin: str, mint_ticket: MintTicket,
+                   params: dict[str, Any] | None = None, *,
+                   http: HttpCall = urllib_call, mint_scoped: ProfileMint | None = None,
+                   configure: ConfigureFn | None = None) -> dict[str, Any]:
+    """删除智能体：`DELETE /api/profiles/{name}`（native-profile-registry 票，按目标 profile 绑定）。"""
+    params = params or {}
+    name = _profile_name(params.get("name"))
+    if name == "default":
+        raise DesktopApiError("BAD_ARG", "默认智能体（default）不能删除")
+    client = _Client(api_origin, mint_ticket, http, mint_scoped=mint_scoped)
+    raw = client.request("DELETE", f"/api/profiles/{urllib.parse.quote(name, safe='')}",
+                         None, None, scope=name, purpose="native-profile-registry",
+                         timeout=PROFILE_DELETE_TIMEOUT)
+    body = raw if isinstance(raw, dict) else {}
+    result: dict[str, Any] = {"ok": True, "name": name}
+    if body.get("settlement_pending"):
+        result["settlement_pending"] = True
+    return result
+
+
+def profile_skill(api_origin: str, mint_ticket: MintTicket,
+                  params: dict[str, Any] | None = None, *,
+                  http: HttpCall = urllib_call, mint_scoped: ProfileMint | None = None,
+                  configure: ConfigureFn | None = None) -> dict[str, Any]:
+    """开关某个智能体的技能：`PUT /api/skills/toggle?profile=<name>`。"""
+    params = params or {}
+    name = _profile_name(params.get("name"))
+    skill = _clean_name(params.get("skill"), "skill")
+    enabled = params.get("enabled")
+    if not isinstance(enabled, bool):
+        raise DesktopApiError("BAD_ARG", "enabled 必须是布尔值")
+    client = _Client(api_origin, mint_ticket, http, mint_scoped=mint_scoped)
+    client.request("PUT", "/api/skills/toggle", {"profile": name},
+                   {"name": skill, "enabled": enabled}, scope=name)
+    return {"ok": True, "name": name, "skill": skill, "enabled": enabled}
+
+
+def profile_sessions(api_origin: str, mint_ticket: MintTicket,
+                     params: dict[str, Any] | None = None, *,
+                     http: HttpCall = urllib_call, mint_scoped: ProfileMint | None = None,
+                     configure: ConfigureFn | None = None) -> dict[str, Any]:
+    """按智能体列出会话：`GET /api/sessions?profile=<name>&order=recent`。
+
+    桌面端侧栏（以及资源库）读的是同一条 REST。不用 WS `session.list` 的 stored
+    作用域：实测网关 0.23.5 对非默认 profile 查 stored 恒返回空列表（live 只有
+    运行时还挂着的会话），冷启动后手机就看不到该智能体的历史会话；REST 与桌面端
+    一致。这里只做裁剪转发，`running` 仍由客户端用 WS live 合并。
+    """
+    params = params or {}
+    name = _profile_name(params.get("name") or params.get("profile"))
+    raw_limit = params.get("limit")
+    if isinstance(raw_limit, int) and not isinstance(raw_limit, bool):
+        limit = max(1, min(raw_limit, 200))
+    else:
+        limit = 60
+    client = _Client(api_origin, mint_ticket, http, mint_scoped=mint_scoped)
+    listing = client.get("/api/sessions",
+                         {"limit": limit, "order": "recent", "profile": name},
+                         scope=name)
+    rows: list[dict[str, Any]] = []
+    for row in _rows(listing, "sessions"):
+        if not isinstance(row, dict) or row.get("archived") or row.get("hidden"):
+            continue
+        item = _pick(row, SESSION_LIST_FIELDS)
+        item["profile_name"] = item.get("profile_name") or name
+        rows.append(item)
+    return {"profile": name, "sessions": rows}
+
+
+def profile_toolset(api_origin: str, mint_ticket: MintTicket,
+                    params: dict[str, Any] | None = None, *,
+                    http: HttpCall = urllib_call, mint_scoped: ProfileMint | None = None,
+                    configure: ConfigureFn | None = None) -> dict[str, Any]:
+    """开关某个智能体的工具集（动作）：`PUT /api/tools/toolsets/{name}?profile=<profile>`。"""
+    params = params or {}
+    name = _profile_name(params.get("name"))
+    toolset = _clean_name(params.get("toolset"), "toolset")
+    enabled = params.get("enabled")
+    if not isinstance(enabled, bool):
+        raise DesktopApiError("BAD_ARG", "enabled 必须是布尔值")
+    client = _Client(api_origin, mint_ticket, http, mint_scoped=mint_scoped)
+    client.request("PUT", f"/api/tools/toolsets/{urllib.parse.quote(toolset, safe='')}",
+                   {"profile": name}, {"enabled": enabled}, scope=name)
+    return {"ok": True, "name": name, "toolset": toolset, "enabled": enabled}
+
+
 # ---------------------------------------------------------------- 分发
 _HANDLERS: dict[str, Callable[[str, MintTicket, dict[str, Any] | None], dict[str, Any]]] = {
     METHOD_PROFILES: profiles,
@@ -710,20 +1204,38 @@ _HANDLERS: dict[str, Callable[[str, MintTicket, dict[str, Any] | None], dict[str
     METHOD_ROUTINE_RUNS: routine_runs,
     METHOD_ROUTINE_ACTION: routine_action,
     METHOD_ROUTINE_CREATE: routine_create,
+    METHOD_ROUTINE_UPDATE: routine_update,
     METHOD_LIBRARY: library,
+}
+
+# 需要按目标 profile 取票（native-http 票据的 profile 作用域）或专用票据用途的方法。
+_SCOPED_HANDLERS: dict[str, Callable[..., dict[str, Any]]] = {
+    METHOD_PROFILE: profile_detail,
+    METHOD_PROFILE_CREATE: profile_create,
+    METHOD_PROFILE_UPDATE: profile_update,
+    METHOD_PROFILE_DELETE: profile_delete,
+    METHOD_PROFILE_SKILL: profile_skill,
+    METHOD_PROFILE_TOOLSET: profile_toolset,
+    METHOD_SESSIONS: profile_sessions,
 }
 
 
 def is_desktop_method(method: Any) -> bool:
-    return isinstance(method, str) and method in _HANDLERS
+    return isinstance(method, str) and (method in _HANDLERS or method in _SCOPED_HANDLERS)
 
 
 def dispatch(api_origin: str, mint_ticket: MintTicket, method: str,
              params: dict[str, Any] | None = None,
-             *, http: HttpCall = urllib_call) -> dict[str, Any]:
+             *, http: HttpCall = urllib_call,
+             mint_scoped: ProfileMint | None = None,
+             configure: ConfigureFn | None = None) -> dict[str, Any]:
     handler = _HANDLERS.get(method)
-    if handler is None:
+    scoped = _SCOPED_HANDLERS.get(method)
+    if handler is None and scoped is None:
         raise DesktopApiError("UNKNOWN_METHOD", f"未知方法：{method}")
     if not api_origin:
         raise DesktopApiError("GATEWAY_UNAVAILABLE", "网关未就绪，请稍后重试")
+    if scoped is not None:
+        return scoped(api_origin, mint_ticket, params or {}, http=http,
+                      mint_scoped=mint_scoped, configure=configure)
     return handler(api_origin, mint_ticket, params or {}, http=http)

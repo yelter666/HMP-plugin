@@ -12,8 +12,11 @@
   `dashboard_auth/native_http.py::HEADER = x-hermes-gateway-ticket`。
 
 安全边界：
-- session_id 由手机给出，但只能是它自己配对时桌面里存在的 id；profile 不参与，
-  完全由 grant 的 profile 决定，配对设备删不到别的 profile。
+- session_id 由手机给出，但只能是它自己配对时桌面里存在的 id。
+- profile 可选：多智能体（profile）各自的会话库独立，非默认智能体的会话必须带
+  `?profile=` 才找得到。profile 名由桥先做形状校验（proxy._profile_param），
+  目标 profile 是否被网关服务由上游兜底；票据也按同一 profile 作用域现取
+  （`mint_ticket(profile)`），拿不到该 profile 的票就删不了别的库。
 - 票据一次性、30s 过期，这里每次删除现换一张，用完即弃。
 - http 调用注入，便于在没有网关的单测里断言 URL/header/param。
 """
@@ -50,13 +53,15 @@ def error_frame(msg_id: Any, code: str, message: str, method: str = "session.del
 
 
 HttpCall = Callable[[str, str, dict[str, str], bytes | None], tuple[int, Any]]
-MintTicket = Callable[[], str]
+# mint_ticket(profile)：按目标 profile 取票；profile=None 用默认 profile 的票。
+MintTicket = Callable[[str | None], str]
 
 
 def delete_url(api_origin: str, session_id: str,
                request_id: str | None = None,
                expected_revision: int | None = None,
-               expected_generation: int | None = None) -> str:
+               expected_generation: int | None = None,
+               profile: str | None = None) -> str:
     base = (api_origin or "").rstrip("/")
     url = f"{base}/api/sessions/{urllib.parse.quote(session_id, safe='')}"
     # 上游 delete_session_endpoint 的 request_id/expected_revision/expected_generation
@@ -74,6 +79,9 @@ def delete_url(api_origin: str, session_id: str,
         query["expected_revision"] = str(expected_revision)
     if expected_generation is not None:
         query["expected_generation"] = str(expected_generation)
+    if profile:
+        # 非默认智能体的会话库：详情与删除都要带 ?profile=<name>，否则 404。
+        query["profile"] = profile
     if query:
         url += "?" + urllib.parse.urlencode(query)
     return url
@@ -98,15 +106,17 @@ def urllib_call(method: str, url: str, headers: dict[str, str],
 
 
 def _detail(api_origin: str, ticket: str, session_id: str,
-            http: HttpCall) -> dict[str, Any]:
-    status, payload = http("GET", delete_url(api_origin, session_id), {HEADER: ticket}, None)
+            http: HttpCall, profile: str | None = None) -> dict[str, Any]:
+    status, payload = http(
+        "GET", delete_url(api_origin, session_id, profile=profile), {HEADER: ticket}, None)
     body = payload if isinstance(payload, dict) else {}
     return body if status == 200 else {}
 
 
 def delete_session(api_origin: str, mint_ticket: MintTicket, session_id: str,
                    *, http: HttpCall = urllib_call,
-                   request_id: str | None = None) -> dict[str, Any]:
+                   request_id: str | None = None,
+                   profile: str | None = None) -> dict[str, Any]:
     """删一个会话，返回给手机的 result（含 `deleted` 供客户端确认）。
 
     上游 `_mutate_session_request` 要求 `request_id + expected_revision` 齐全，否则
@@ -126,8 +136,9 @@ def delete_session(api_origin: str, mint_ticket: MintTicket, session_id: str,
     if not session_id:
         raise SessionDeleteError("BAD_SESSION_ID", "缺少 session_id")
 
-    # 票据一次性：GET 与 DELETE 各取一张，不能复用。
-    detail = _detail(api_origin, mint_ticket(), session_id, http)
+    # 票据一次性：GET 与 DELETE 各取一张，不能复用。两张都按 profile 作用域取，
+    # 与 URL 上的 ?profile= 保持一致（否则上游 403 profile_scope_mismatch）。
+    detail = _detail(api_origin, mint_ticket(profile), session_id, http, profile)
     revision = detail.get("runtime_revision")
     if isinstance(revision, bool) or not isinstance(revision, int):
         # 详情拿不到 revision：可能是已经不存在的会话，交给 DELETE 去判幂等。
@@ -140,8 +151,9 @@ def delete_session(api_origin: str, mint_ticket: MintTicket, session_id: str,
     status, payload = http(
         "DELETE",
         delete_url(api_origin, session_id, request_id=rid,
-                   expected_revision=revision, expected_generation=generation),
-        {HEADER: mint_ticket()},
+                   expected_revision=revision, expected_generation=generation,
+                   profile=profile),
+        {HEADER: mint_ticket(profile)},
         None,
     )
     body = payload if isinstance(payload, dict) else {}
