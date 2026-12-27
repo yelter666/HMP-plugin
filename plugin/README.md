@@ -1,7 +1,7 @@
 # Hermes移动伴侣 · 插件包
 
 统一包（一个目录同时供 agent 侧、桌面 UI、后端路由使用）。安装到
-`$HERMES_HOME/plugins/hermes-companion/` 后，桌面端会加载 `desktop/plugin.js`。
+`$HERMES_HOME/plugins/hermes-mobile-partner/` 后，桌面端会加载 `desktop/plugin.js`。
 
 ## 结构
 
@@ -11,7 +11,7 @@ plugin/
 ├── dashboard/
 │   ├── manifest.json        # web dashboard 清单（P1 隐藏 tab，仅占位）
 │   ├── web.js               # web dashboard 占位入口（P2 才做 UI）
-│   └── plugin_api.py        # 后端命名空间 /api/plugins/hermes-companion/*
+│   └── plugin_api.py        # 后端命名空间 /api/plugins/hermes-mobile-partner/*
 ├── desktop/
 │   └── plugin.js            # 桌面面板 + 侧栏导航入口（纯 ESM，无构建）
 └── core/                    # 宿主无关核心，随包一起发布（自包含）

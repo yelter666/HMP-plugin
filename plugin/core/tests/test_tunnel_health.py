@@ -177,3 +177,99 @@ def test_drain_stops_after_the_process_is_replaced(tmp_path):
     finally:
         proc.terminate()
         proc.wait(timeout=5)
+
+
+# ---- 面板误报「cloudflared 未在运行，扫码会失败」（2026-12-24）----
+
+def test_named_start_timeout_keeps_process_and_reports_connecting(tmp_path, monkeypatch):
+    """边缘握手慢于 25s 时不能杀进程，也不能把状态标成「未在运行」。
+
+    真机现场：quic 握手反复超时，注册耗时 30s+；旧实现超时即
+    _terminate_proc()，桌面端请求 30s 超时，面板显示
+    「cloudflared 未在运行，扫码会失败」，而实际上隧道随后注册成功。
+    """
+    from hermes_companion.provision import TunnelRecord
+
+    class _SlowProc:
+        def __init__(self):
+            self.stdout = _SlowStream()
+            self.terminated = False
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    class _SlowStream:
+        def readline(self):
+            return "INF still dialing edge\n"
+
+    proc = _SlowProc()
+    monkeypatch.setattr(tunnel_module, "TUNNEL_START_TIMEOUT", 0.05)
+    monkeypatch.setattr(tunnel_module.subprocess, "Popen", lambda *a, **kw: proc)
+
+    instance = TunnelManager(port=3181, state_dir=Path(tmp_path))
+    instance.record = TunnelRecord(
+        hostname="hermes-test.aimobile.top", tunnel_id="tid", token="tok",
+        provider="hosted", host_id="hid", port=3181, base_domain="aimobile.top",
+    )
+    url = instance._launch_named()
+    assert url == "https://hermes-test.aimobile.top"
+    assert not proc.terminated, "慢握手不应杀掉 cloudflared"
+    assert instance.running is True
+    assert "正在连接" in instance.state.error
+    snap = instance.snapshot()
+    assert snap["running"] is True
+    assert "正在连接" in snap["error"]
+
+
+def test_snapshot_adopts_live_named_process_when_handle_is_lost(tmp_path, monkeypatch):
+    """热重载/句柄丢失后，本机还活着的那条命名隧道应被认领，而不是误报断开。"""
+    from hermes_companion.provision import TunnelRecord
+
+    instance = TunnelManager(port=3181, state_dir=Path(tmp_path))
+    instance.record = TunnelRecord(
+        hostname="hermes-test.aimobile.top", tunnel_id="tid", token="tok",
+        provider="hosted", host_id="hid", port=3181, base_domain="aimobile.top",
+    )
+    instance._proc = None
+    instance.state = TunnelState()
+    monkeypatch.setattr(TunnelManager, "_named_process_alive", staticmethod(lambda binary: True))
+    snap = instance.snapshot()
+    assert snap["running"] is True
+    assert snap["url"] == "https://hermes-test.aimobile.top"
+    assert snap["error"] == ""
+
+
+def test_snapshot_reuses_the_pgrep_probe_within_ttl(tmp_path, monkeypatch):
+    """面板按秒轮询 /status、手机每次连上都先打 /health：短时间内不得反复起 pgrep。
+
+    旧行为：`snapshot()` 先对一次账、`running` 再对一次账，没拿到句柄时一次快照
+    要起两遍 `pgrep`，加上 `/health` 里的 `degraded_codes()` 就是三遍子进程。
+    """
+    from hermes_companion.provision import TunnelRecord
+
+    # 同文件里别的用例会留下空转的 drain 线程抢 GIL，把 TTL 放大到不会误过期，
+    # 这条用例只验证「命中缓存」这件事，不验证 2 秒窗口。
+    monkeypatch.setattr(tunnel_module, "TUNNEL_PROBE_TTL", 300.0)
+    instance = TunnelManager(port=3181, state_dir=Path(tmp_path))
+    instance.record = TunnelRecord(
+        hostname="hermes-test.aimobile.top", tunnel_id="tid", token="tok",
+        provider="hosted", host_id="hid", port=3181, base_domain="aimobile.top",
+    )
+    calls: list[str | None] = []
+
+    def fake_alive(binary):
+        calls.append(binary)
+        return True
+
+    monkeypatch.setattr(TunnelManager, "_named_process_alive", staticmethod(fake_alive))
+    for _ in range(3):
+        snap = instance.snapshot()
+        assert snap["running"] is True
+        assert instance.running is True
+    assert len(calls) == 1, f"{tunnel_module.TUNNEL_PROBE_TTL}s 内重复探活应复用缓存，实际起了 {len(calls)} 次 pgrep"

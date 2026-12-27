@@ -232,7 +232,7 @@ export function createEnrollHandler(env, { fetchImpl = globalThis.fetch } = {}) 
           `/zones/${zoneId}/dns_records/${existing.id}`, record);
       } else {
         await cfApi(fetchImpl, env.CF_API_TOKEN, 'POST', `/zones/${zoneId}/dns_records`,
-          { ...record, comment: 'hermes-companion named tunnel' });
+          { ...record, comment: 'hermes-mobile-partner named tunnel' });
       }
 
       return json({ hostname, tunnelId: tunnel.id, token: tunnelToken });

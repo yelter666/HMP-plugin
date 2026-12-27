@@ -1,7 +1,7 @@
 /**
  * Hermes移动伴侣 —— 桌面面板（统一包桌面半）。
  *
- * 加载方式：`$HERMES_HOME/plugins/hermes-companion/desktop/plugin.js`
+ * 加载方式：`$HERMES_HOME/plugins/hermes-mobile-partner/desktop/plugin.js`
  * 纯 ESM、不编译：UI 用 jsx() 调用，可 import 的只有
  * `@hermes/plugin-sdk` / `react` / `react/jsx-runtime`。
  *
@@ -20,14 +20,14 @@ import { haptic, host, PALETTE_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, usePluginI18
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { useEffect, useRef, useState } from 'react'
 
-const ID = 'hermes-companion'
+const ID = 'hermes-mobile-partner'
 
 /// 插件自己的页面地址。侧栏导航项与 openPanel 都用它，避免两处写死不同值。
-const ROUTE_PATH = '/hermes-companion'
+const ROUTE_PATH = '/hermes-mobile-partner'
 
-/// Hermes Mobile 应用图标（64×64 PNG，来自设计仓库 design/icons/hermes-mobile）。
+/// Hermes Mobile 应用图标（64×64 PNG，最终版红唇 wink 稿；来自设计仓库 design/icons/hermes-mobile/app）。
 /// 内嵌而非相对路径：desktop-plugins 只同步 plugin.js，不同步 assets 目录。
-const APP_ICON = 'data:image/png;base64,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'
+const APP_ICON = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAb50lEQVR42sV6d3xVRfr3M3PKPbff3PRCOgmEXkRaABFRpOuuVFcQWVgRYVF3BdGFRbHXXXsDEREboHQIvSWEBAghhfSQcnPvze3l3HPOzPvHURZX1w2rv887f809d+aZ+c7zzDNPQ5RS+C0apZQCYIR+eZhCCEYI/bdhXW/o1wOglAJc25ISDAQDIQUxmGUYnkGSTMMyYRmwGASG5dRBhBCM8W8CgP2V8wml6qk7nY6SS00XKjtabG6H02HvdMoRUW/QKwoExbDACiaLISM9IX9Q5h0j+2JWoyL/9az4lRygACgY8BacLt937NKZ00UNVeeD/nYEEiJSwO8B4IEQzGOEGMCc3pJiSerTM6/nopmjpk8Y9duwgv66dv5i2ZqXtgwdvwhr4wAYwMx/PCqNAXMCy7HGuJzYvLsWrHjV5/VQShVF+TUb+FUc+G7vkW0Hyg/u/Lq5+ggwGlDCAJCWnTv+1lv79++TlJAAAC1tredKSwsOHG5qqAUApI0CKaAXtCh6QI8+/bf+Y3lGetqv4sP/AJoQSind9t3+afOfjkkdjjhBJTXtrrvKLl74T7POnDk9fsIdAAAgYK1JazDru93Sc/TC+qbGX8OHG+aAelr7Dx39cMuxfbuPehxFEPEZLFEF+3YPGTIUAOrqavcfOFBeUensdBl02u5ZWfn5I4YOHa5O37t754Qp00BRkNZo0saAJS+re9LhL140mczX9MH/IQcUQiilly9X/W7+Y3HZs7E2CQBye+ap/3766Se5PXr+7CrRsXFr1/5NHeZwOmJi4wAAeE123q1C8uRZi9b+wFtyoxyAG5EcQilViPLgo2szhjzMW0cCgDU2kVIaiUR69er9w2U1ak3RGmMMZ4jmDdG8IRrrLAAMAFiiogrPnKaUBvw+jVYHANa42GHj/gzRo9/f9M3/Jkg3AECl/unn2/qOnq/PWoQ4DQCExZCtve37N8UQw+osrNbI6c1IMCHBhLRGtcPozLw5FgABwOdbP6eUni0+q85auGhZ95sXJfedZLPZrjG56w13XdIwxj6/d+u2vXaXoLhOU0l87qWXNbwQn5CY0zOP15mJHFGIAggI+enNoXIkjAQj8MaZM2Z+u/PbwYMGP/jQMgBIjOPvu2dCy6WWtzd8/f3T8n9xB9Tj37Tlmx5DZsVmTgcAXmeklMYmpqxavTomLgWAY3QWJJiw1oQ1Rk5vQYIJCyZGa8ZaMxZMWGNMSs0AgIWLF/ftP8DR0aHqj6LCowUFJ0GbP3jsXJfLdaM3oascUPX0/sPnQoFgxFcGAK+9/OLf1q6ZMmkCAFAaEUwmJehHlJJQJDkpPjsrnYbDgkZQIhIJhRmWI2I4PiFu1uxZ77399r1z5zy4dCkATLvrd4LWVFd7Djjc0Ozdvf/4D8ZVVxvuouoEgIqKikuVjUrY5vG0AODU1MTt3+364L33EhPiqqsuJSdFc1pddJQJIJyZmTHultEAkaCnIyk51hJjlfxOAKmuvm7ZQw9WVl6uvHJl1+59ALB+/d/79h3w8cbNWj6sIO2uguPXDuu3FCFVfj7a+Hl63ynxSd0BYODNw5cuW7ph48clJcWU0paWRkrpK6+8AphbumzpwYL9GzZ8WHD48CMrVuzdt/vIof1Oe/uI/PyyslJK6YjRo9Wln3/hRUop0pkAQBudE5u3IG/Y9La2thuSoi5hVW3Gqpp6KofCIQ8ADgX8OdlZhYXFx0+cuPueWU+sXvvJpk1ffrMdiPSHuXNPnTxdcOSoIkt3Tp5y7tzF9S+88uobb/fM6W61RBNFnjRhgsr8d97/AABm3zUNABTRiQl0OkKXLtfcmBR1+RWQZy94JDl7GK/VA6fXGExff7lVo7ekZ3QHAGB1AGCKjl/80BJgBADo1b//z5vvgiG3Zx7wBtAYANiI37HkwSUAwAiCNf1ua9bkF15754YeBNw1fwX8Ab/PFw6GvAqlIAV65/UqKr0gBtwNLe2s3sIJWgAYN3bMvHvnghLmjDHll6q1pmjOYGX1VsEcbY5JQIIZeIMcUaqq6zCLATM8I+cvePM92xQEoMiSLDkJ0lZUNtzQNegqgNq6Ro9fprIfIQYA+vXtdfDgIQDgOE5RCCAEAGNGjbh5yFAAkEIhzDLhiKgoiqLI4WB4yOD+NBxmMMNoeMxrgACiwHDM2VPHDMTLCBZAVI64GVbf1NoRiYS6LkVdBXridKnNZheDbkAMALAcV32lDhidQhQAxCIEADk5OQCQ12cAyIExI2/GAERWWIYFKWAym4eNuFkJexBmKKUYIQRAMJ9gQKGCFQnJyaAgWXRjxF5t7Wxr7/gt1ajKzeLzFaGgKyKGCaWANbZ2WygYAhYjjGg4OGzoAI3RMmTITQDw4rNrAUBntixZ/ABIfooAcYZ9ewvWPrmSFbRACMsyCCOEQQGNaC8PB2wxFgGzGkXyESJ5/JGGptbfjAMqlQ5ba1OLSwx5Kf4eT9PVq5hnAIDnGADJ4XRlZaRNmTLtw48+vnPi5Pvuv3/n11/NnHHPvPvny/5OKoX8HseGz7Zk5+TKIbfkd0kBnyLJhFIJCBCkUKzVGxTJi2gkIuOqmobfjAMqgIbGqy5PkMiBKJMVIwDEtLW1CbwGRH/vHrnde/TKHzG8/ML5pQ8t3r9/n8FsWfLHB2bOmv3FV19//OFHO3Zs656TAwAut++T99+9/c7Jd98zY9Xqx0EKU0JESQaqiMGQ2WwCWaJyALC+uqZJ1d6/gRpV1dl33+7uNWx2bFJmSnoupzUhwYQFo9YUCwBfb/uGUrpmzZohw/Ln3Hvf1i8+P3bk8P79+6933rZ8vqWmuurfKHfL7A6ANAarxhAVm9itV/9BAGBKGBrb6/7JMx+mtKsPWZfCKt6AX5JlwBzLaykoAAwgLCkyABQcOrzumefOFxclZWQXnT6+efNnY8aMOlxwUJFlzGBKQZHlmTNmhgLevXv3HCw42N5uv/uuqdOmTkEYA1CFKFkZqbUNTelpqQBIDNu1jKa2saOlpSU5OaUrcZcuAQiGRUUWGcwijAgARghjRBEFAK/Xt2Defceysz7fvIFhNECkqJjoxvqatIxsWVYQAo7jHA7HnD/MJbKi1Zu/2/71hYsXbr/9NjESAUAKEFuHXRYjDMacwSiG7EAUjy9y6XLtbwmAxYwiKyzPAcWUIr1WgxF4QiIAnDxVuGnDxx32jpUrV8++d+7V5uZvtm4FQmRZwpihlAJQjmM/3/xZVJT1epq2ljZgBESRGI6ArATCAaPB1Nl+lUh+mdWeKSm//bbRXbkGXQIQF2OkiowQZhkGCMTFWP3BsMcbwBpz/ZWKq1eb/r5mTcm5Yg3P9+rTFygllCKEVQVACDWbLQAgSRKllGFYhsH1dXWghEFjRBQkmQDGbpfHoNN3AkQCrfqYXmeKKoFEMObpfwOB/5sZBwCQmprM8RFJYQEIBZLcLYVSCoRwWg4ANn/2OQAMHDS4V5++AEAoAYQwZhiGUQWAEEVRFIZhWJZVFBkAqq5UAwDLsgSAAAWGdbt9DEaAmbC/nkFsTYv9QlkVANCfenc3CAADQF5ubnaKSZTYYNCPGJSanOTyeoHDsiTxevOzz78UCvkBICJJiqIAUIRwOBz0+d0YY0pVc/ZH53j8xMnviSNKgQDGIVH0+rxYYxB9raLo9Yn8qXMVv/YdIIQCwJnC4s3bT+j0Zg0rhWVdjNmUnJQk+V0MwwGBSETyBoLHjx4HAAZjAKAEEFAxFN63a4+jvc3r7lSjPd9rPZYFgF17DgAApQoChChCCAihHp+f57icrG4uWy2i+sKzFQCA/ptVh38p7IzRyZOn1ryw+eV3dtUF4rR8RJS54cOG+oMBAGAQBqAMz1MxwHIcACiKgtQHCCGL1fq7GbNiEhKjomMAIVWfqEGx1paWC+cKEW8khOAfnA0KABSFve7b77hNYLxAUbUj0lBfi344xxsDoNpb4XDgnY37Lp4vanfU+yz9FKLlBXbsLcO/2b4LECcTBTBghAHgT8tWAADDYKLImMW+pqaOU4XN23c3bP6y7sNP63buETvsCGPVNX1s5RMAwPA8keS0bkkKlQFRAEAMAyCnZmbnZid4Oq/6I+zSd4tra+swRuQ/20X4FyyIgwUn69r8fncNS5R4uUMfk9E93bLj231tzXVYqyOgYEBEURi9tbq8bNmf/8wwLGawIklCTGyg5FLN9InVcxf6tJqU8WO1ifFiOKzRaHbv3fPZpo2cwSKLYY0gjBo1HMIhBBiAAiIAkByXZNSjcMjjqSkqO1v+6hfn4BcTP+wv+JAnCi9RIrMMuJtLY6JiiOhsaKiwtdsBCwAUqCq+VFZkVhf1xmuvKYr0zzf+iRmQWZrx0ILk6RO8NnvMwH4KpZQgQRB27to1edIkYHU8y0l+d+8BfXr16AlAWMxIhBCFAoA1ynKpvEKHLAjxRoOl+IrvbEnZTQP7EEIxRl3lgAqgoaG2w9ZkjbIEPG1VpTvqqwttHU6g4b798jQsDwpFGFEKCIASwuqi3vzHm0NuHtbZ6WARopTi5KSogf2kcJBBCGNYteqJyZMmAaPjeR4xDAA8vGSxLxQBAIoQAqwE/Rk5PesbGu2tDQZBVkIhJiqJMNpjheX/oxaiJNje3pGWljH2tnFhvyfi94ASnL9gXlZmasjrAAyEElU6KSIEZNYQfbboTHR07OtvvI4QYgEYAE7QVVVX9eiZ9+yz67VRccCwmEH+TqcxOu62cWNfevEl4ARFkQEhAJLXI+v5V/8BALwGQhEfVTAVPU1NtQDws8f/8wCueRKZqbGix3boQJFWw7/1ztvzH1j84IqVI2+ZlJSTH5s5MDnOgjBS1QdFABQpssSZYgDY5cuWp2Vmf/TxxydPnbr/j4t75PaoqqzY8OnmuLhYiPgpQkCl559+6p5Zfwh4XSyvU+1WVmcqKDjRUF3H6ixYCnjCRKs3B9qvRLztN5wjE8NifWPzF19/eaVVxIKpZO8nd971+0HDRpr0xqzU+LrGlnsWPTUgPnj0WCHW6gAoAkAUACNFDPfIy2tobA557dcT3P7drqmT7jRGxfp9QQDav39vBKj0XBGnj1YUCX0vRWrKELSC1u+ydRu1KqPf8IZj7825o8f6557/TzYF+29njxAqPFv63d5DBrPlzolTThaWPrO7c+xtczgUuGfC9wGpU8cOeFtritr9wDEsQyP+IDAsYlkqEVDCLMuVny8eOGig2+UEQNFxCbt27bx58EAA4AQNuB2cwXq+9CIQEYBX5AjCmAJgjBEAgxCA7HfZjKm3Zg68vbPuCHVX9O07Q90c/JwuYn96dz/e/NUD82YN7t8bAN557QX7jiM70rNeXTULAIKhsE4rVFypB4WEfDatNVnDIoQZinHE7bYmpcRac4xG/davvpp73zwpIjY0NmVkZZaUlHzwwYc5uTnTp0wuKDjSWFupMccM6Jff0nq1ueYKMDwwDAl5ftgFY82dlT5ihr35gv3it1nxllG3jPn+YYWfM67/LX9RV9943+JHJFlWP6Zm5KrDdu7eQykVIxFK6YTJUwFg5JhRO77b5fX5KKVer+/1N98yRsV6PC5K6aHDh2wdNkrpCy+91HS1iVJ66vSp8suX1PzI40886eh0qvSXPLxcY4oFpBk/cfKadesfXbly3OR744etso54KjYzPyml244d236aIvr5BIcKYM++guWr1qtfGhobAGD8nROffu55t9dDKRVlhVLKafjf/X66Oqa4uPhiWZnanzBxYlt7+/XUly1f5g36/rXEdX+pJ1R6vhQwv/fAgetnlV0uHzr50eSMATNmznr9rQ/eem/jmx99+d3h825v4JcyNCqAl9949/2NX1FKJZnYHc52m+2ac+sPhhVKW1rb8nr3UD9u3LQpOzPzlddfU39+tuWzuvp6SmlFVVVycgqn0fQbOFD965n16++ZMUPtf7XtmzsnTVIIpZRu3rJ5wsRJ6vePNn4yYdKUsxcuUkodbm9yjxFL/7yipr7RF/QHIuRQcfULm49tOVD2rzzpv4UWVflqbGrNzc0CgGAoZI22xsfFqZaWx+uLRCIY4FL5pT8tXgIAzk7X1KnTrtTWTp409Z33Pnjiyaf27T9gtUYDwJ49e1parkqiGJ+QqBLfvGVLZVWV2n/3nfd279wpK7LqrC764x8BICzKOkGbEBN9rrAQAKLNxlE3Za9auTIrPVXQ6MpKi28Z1P2x2fkKwPaCUkD/so7w9brf4XB4/OG0tBRRihAg/mC45PylZ559/rHHV+n0xlAwFCFgd3RkZGSFRUkQhLmzZiOExowZZbd3GPT69rY2IAwF6HT5VLLduqWp/ogoir179wUAAhARRZ05SlGAAISCIQYjALA77PEJCa/8881JU6eXX6kHgJyszPJLlwBAlqR58+8bOjx/+/ZvxYailf/Y5g+E8A8YfvSQNTY1MxrBajF63H6LwTB39qxBA/qsXvV4ZWUlz4Iv4CcUKiuvXLx4UdBwPn9gzbq/f7tzV11N/ZNPrOI1GkLBbNEhAH/QrxLMzc1VF3B7vNk5Oep6dqczKsqi1bAYoKGh/tuduwCA5fi//e2JKINu8IC+yx5aPHR4/iuvvj5u7C1ffb1N0PAV5ZfXPbNu5eOPLlj4sDbaJPpc/wobXX8Btn657ZE1r0ckqelqWyAsp6Z2U8f8/en1YlCqq66hlK7+2zoAKDxb1OnxhyLEH6aFpeULFj0EAGPGjX/n/Y1/fXLdoKH5ABjzwoRJUxcsXLzk4RWI106cetc/39/w5fadcQnJPfv2r2qyucL0qXXPAcD58ir1ip89d7ahsYlSWlFdu3DRHw8fPTFv4QNR0bHbduxU9/nAyg/yZ6+mRLy25x8BWPvsqy9/8JXL5auta6murTeaTGqwf/vOvUFKd1+o/+B4+ejpc1VU6WlZPXr2Sc7szeiiADADoEEawFoAMMYmc4YoncmiM0cDsCxrMmtjTJYEAADgdZZ4jtMAsCZjYkxCOgDweusjT792vKzOHqQdfqXG5p8z/0+jx4xRUS1+cMmKx/7a3um72mavrW0cOu2vDpfnmkr9UWRu/tIndhwsinh8hNKC0+cAAHE6QdBMWrS8551zNWl9wBAflZSenJSWaO2W2WdYVr+RAGAyxN79l2fmfbR54afbM/qM0miNWGPQmcyZ2dk6k8liTl78ybZnaxtvfeBRBgvaqBgAnDNo1GO7C6ateS41c1C/EROyeg0DrAPBmpg7svets2OHzQQuDjjD+ne3doYopVQmtK6+2S9GysrOmwf/vvRyw7WoIXvNgvC6nO4Q1XfL+LSo+uCJk4X7dkTHxbu9flEiJ774VKfTxbM8k2D1djh6zls06OknsZE/9eTrtRdOZA0fmfn8qjBAZ6O95b4/GHglLinNFBer5XmzVnB2eAP98zoyUy8eOZSk1yOtXsEE9Gbn+LGarF54/+H7TuyuqWz8ctQ4u72mrepkW0O5MSEF87xByz/56NJPPt18x51TcnvkJSVGuUrrXn/1FZMxVovFH5kSKoCOTret4dL82dOby85xCKJjYkzmOEqRL+Bzu12coFNk2eNy6mWsvXVshcATCYJJcRZgUh9beaETkALOgpNaJTRi1Qvp989noszeuparb70Z3P1tOzVcrXL3f+wvubff4b1UVvPi883t7cWL/tJ05LCpW2IlQHXtVbu9hgVGYPUR0RdsLCdYI7GmeKuhqfTIa8f3gjaBz5si6ZNifLhft5DZpLum9/G1Xkpyiuxvbw3EZfW9JT4pBVjB1tHSabdLwcDv75keE212uhzdU+Pju3f3JPRovRRsrweRt8aMuNXb8ybbufrOIDQfPp4ycz5evfxMlevIu182JSYzi1Y4tSaHh3OFLZ3m9KLKdsfEkdLtU7S9Bw3+4IXsefOIwdoM0HLybAxvmfb2pvvPl9938OTNv7s/KS42Ivrdbq/eFJWcnpqYaDJ0G5oUHUPai5OiNQmJKT/igApAEDTPPr3u3kUP117R65A36LYNuGn47DmzQJHnzJlztam5rcMWo9UseGOjEyeKxwqIJY6N6qlf+nr9N+dQcwnWLGRcbnTP4urj0Hj36KCrKc9ayiTkCj3yOh08OXOs+S+jdck9MrdXSLr0kKW5qBE6SspYU6ztKrhKSjJXPxdcOKvo6yPGbt0yP3lfs/zJ8cGmPUcO2WwdDMaMIUapPNDZfDQlDh5auuT6l5e9LgqkjL5l/Cdvv3G54vLw/HHBoD+vV160xQQAikJiY2NvwvDhP99q0WUlOcG3faOcOoS76d4AGxfYdK+2zzj2QlBxdbqb9azbmZCdQGl8xJcm1VdJnoBYHtI4gqnpsUL+NN9FUC5UK4o+WAJKcyMaOMFdBHpBF+g5wbXLRQ8V25Ri16pHbWk3L0jq/ciqxzdv/uzCxYvtLW2IOZ9394gHlywfPGDg9RVe7HWpJIYQMubW8bfeNv5fZZ6KghBimO9Hf3f0ONXPlM6GwnWnWGqlCWbFuV9pOIBvWoPaqNhaLp/exfVfYRj/FeaFkFMT2rGamnM4l4GQdMO8i8GwFuqaPUff1Y98ViqTFLGTCSdFztsj9mZaCQxuCzvqQRvd8uoGW1Pt+e5ozrwZz/x9nT8YdLs9GDMx0VaeZ9Wyk5/3BzDGqqWkcgchYBjm2i23tzaWOFl98viwvQa5mxV7JfKVy6de0grREXcZdhzFoiQfXw+hdruhJ1a8GlsBqT7M9THI5WvBUdFkHc1rNWz1JtbdSgItkfpdos+vIUZWknyNl0nhF0LfZTwzmAS8PPKR3W/qVz+qRu+Meq3JoFMrHhBQ9GPnmP1pPOKnXoMK4MSZ0ua6pjhuLeksJ6ATPFX6I7NEb6cCGuPZp4giiRzb6nWnXN7EcCyLGYoZF2gT28+itlORiGR0lgmCrq2tlTNYDRdfDkcks8Kjc6vDldE85iPHnpa9LZA2GcwmljQackekpaaoocVr+/nZ5HHXCl8RAoCgJLPeFlP1p5jVKgZDR0tLEkoJy6TT1ijHxRNCg6LHYLG2e8Mcw2MGRSSZZaCloxNhFImIOr2B8Yl+UWFEpyyZMMaSLEYxMhvxNXR2GDScue5zsXYrxRzOmi5RkpGa0JU8WZcAqIGxEcMGZWUmVZ0/r9H6I2Ik/5YRnU53MMiOGzuqtrYhHA6bTKY/L3/4fEnp7j37EIN69eo5ceLEkuKSDrvDYDRcqa7y+wJ3TLi9qqqysLBYIXJYlBwedyAUyUhLdDpcLc6wQcchQ4yrTRwUFxp801AA+K8Zmq5WLVJKCMX79u967/0PExMSuiUnT5w8lSpEUuSUlG5ut5soitFgNFksQKnTaZcJibFGC1q9IssKIYAg4PdRoGZzlN/rdThsoVA4GAo3N9Y1NTePzB9Vcbl8w8ZNTa1tBLjc7unrVj8+asxY6EKK6QbKLgmhEUkOBUMMy2o0Gkopx7EYgyIrahAcIYSoGkrGP5SO0e/zpZQCYhBQStW6BAwUiOoSApUiMqVgd3ZcbW5SlEhGRlZiQhLH4q5UVqPfqvz+/1f7fxSyoaO8BLe9AAAAAElFTkSuQmCC'
 
 let api = null
 const getApi = () => api
@@ -49,7 +49,7 @@ function describeError(exc) {
   // 宿主对「插件存在但没启用」一律回 404 Plugin not found，面板只看到这五个单词，
   // 用户完全不知道下一步该做什么。这条文案必须给出可执行的动作。
   if (/Plugin not found|plugin_not_found/i.test(raw)) {
-    return '插件未启用：终端执行 hermes plugins enable hermes-companion 后，⌘K 搜 “Reload desktop plugins”'
+    return '插件未启用：终端执行 hermes plugins enable hermes-mobile-partner 后，⌘K 搜 “Reload desktop plugins”'
   }
   const brace = raw.indexOf('{')
   if (brace < 0) return raw
@@ -87,6 +87,7 @@ function useBridgeSnapshot(pollMs = 3000) {
   const [devices, setDevices] = useState([])
   const [limit, setLimit] = useState(0)
   const [sessions, setSessions] = useState([])
+  const [update, setUpdate] = useState(null)
   const [error, setError] = useState('')
   // 轮询与操作后刷新共用：任一来源返回前递增，让在途的旧响应自动失效。
   const generationRef = useRef(0)
@@ -128,12 +129,21 @@ function useBridgeSnapshot(pollMs = 3000) {
     }
   }, [pollMs, reloadKey])
 
+  // GitHub 仓库版本检查只做一次（后端自带缓存），不跟着 3s 轮询反复打外网。
+  useEffect(() => {
+    let alive = true
+    getApi().rest('/update')
+      .then(info => { if (alive) setUpdate(info) })
+      .catch(() => { /* 离线/旧后端：版本提示静默降级，不影响面板 */ })
+    return () => { alive = false }
+  }, [])
+
   // 操作（启动/出码/移除设备）之后要立刻反映真实状态：作废在途 poll 并重跑一轮。
   const reload = () => {
     generationRef.current++
     setReloadKey(key => key + 1)
   }
-  return { status, devices, limit, sessions, error, reload }
+  return { status, devices, limit, sessions, update, error, reload }
 }
 
 /// 安装 id 只用于人眼区分「这台机器的桥」，取前 8 位足够，不要整串糊满一行。
@@ -224,6 +234,112 @@ function ActionButton({ children, onClick, disabled, variant = 'secondary', titl
     onFocus: event => { event.currentTarget.style.outline = '1px solid var(--ui-border-strong, #b9b9b9)' },
     onBlur: event => { event.currentTarget.style.outline = 'none' },
     children
+  })
+}
+
+/**
+ * 版本更新弹窗：只提供「复制给 Hermes 的更新提示词」与仓库/命令入口，
+ * 不自行联网安装、不静默升级——插件更新必须由用户在 Hermes 会话里确认执行。
+ */
+function UpdateDialog({ t, status, update, onCopy, onClose }) {
+  const current = (status && status.version) || (update && update.current) || ''
+  const latest = update && update.latest ? update.latest : ''
+  const repo = (update && update.repo) || 'https://github.com/yelter666/HMP-plugin'
+  const installUrl = (update && update.install_url) || `${repo}#plugin`
+  const command = (update && update.update_command) || 'hermes plugins update hermes-mobile-partner'
+  const prompt = t('updatePrompt', { current, latest, repo: installUrl, command })
+  const card = {
+    width: 'min(520px, calc(100vw - 32px))',
+    maxHeight: 'calc(100vh - 64px)',
+    overflowY: 'auto',
+    border: '1px solid var(--ui-border-strong, #5a5a5a)',
+    borderRadius: 8,
+    background: 'var(--ui-surface, #171922)',
+    color: 'var(--ui-text, #e6e6e6)',
+    padding: '16px 18px',
+    boxShadow: '0 18px 48px rgba(0,0,0,0.5)'
+  }
+  const muted = { color: 'var(--ui-text-tertiary, #8b8b8b)', fontSize: '0.6875rem' }
+  return jsxs('div', {
+    onClick: onClose,
+    style: {
+      position: 'fixed', inset: 0, zIndex: 9999,
+      background: 'rgba(5,8,16,0.68)',
+      display: 'flex', alignItems: 'center', justifyContent: 'center',
+      padding: 16
+    },
+    children: [
+      jsxs('div', {
+        onClick: event => event.stopPropagation(),
+        style: card,
+        children: [
+          jsxs('div', {
+            style: { display: 'flex', alignItems: 'center', gap: 8 },
+            children: [
+              jsx('div', {
+                style: { fontSize: '0.875rem', fontWeight: 600 },
+                children: t('updateTitle')
+              }),
+              jsx('button', {
+                type: 'button', onClick: onClose, 'aria-label': t('cancel'),
+                style: {
+                  marginLeft: 'auto', border: 'none', background: 'transparent',
+                  color: 'var(--ui-text-tertiary, #8b8b8b)', fontSize: '1rem',
+                  lineHeight: 1, cursor: 'pointer', padding: '2px 6px'
+                },
+                children: '×'
+              })
+            ]
+          }),
+          jsxs('div', {
+            style: { ...muted, marginTop: 8, lineHeight: 1.6 },
+            children: [
+              jsx('div', { children: t('updateCurrent', { current: current || '-' }) }),
+              latest ? jsx('div', { children: t('updateLatest', { latest }) }) : null,
+              jsxs('div', {
+                style: { marginTop: 6 },
+                children: [
+                  t('updateRepoLabel') + '：',
+                  jsx('a', {
+                    href: repo, target: '_blank', rel: 'noreferrer',
+                    style: { color: 'var(--ui-link, #58a6ff)', wordBreak: 'break-all' },
+                    children: repo
+                  })
+                ]
+              })
+            ]
+          }),
+          jsx('pre', {
+            style: {
+              margin: '12px 0', padding: '10px 12px',
+              border: '1px solid var(--ui-border, #3a3a3a)', borderRadius: 6,
+              background: 'rgba(127,127,127,0.06)', color: 'var(--ui-text-secondary, #c9cdd6)',
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontSize: '0.6875rem', lineHeight: 1.65,
+              whiteSpace: 'pre-wrap', wordBreak: 'break-word', userSelect: 'text'
+            },
+            children: prompt
+          }),
+          jsxs('div', {
+            style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' },
+            children: [
+              jsx(ActionButton, {
+                variant: 'primary', onClick: () => onCopy(prompt),
+                children: t('updateCopyPrompt')
+              }),
+              jsx(ActionButton, {
+                onClick: () => onCopy(command),
+                children: t('updateCopyCommand')
+              }),
+              jsx(ActionButton, {
+                onClick: onClose,
+                children: t('cancel')
+              })
+            ]
+          })
+        ]
+      })
+    ]
   })
 }
 
@@ -361,7 +477,8 @@ function ConnectionCard({
 
 function CompanionPane() {
   const t = usePluginI18n(ID)
-  const { status, devices: paired, limit, sessions: live, error, reload } = useBridgeSnapshot()
+  const { status, devices: paired, limit, sessions: live, update, error, reload } = useBridgeSnapshot()
+  const [updateOpen, setUpdateOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false) // state 更新是异步的，连点必须用 ref 守住
   const [notice, setNotice] = useState('')
@@ -745,18 +862,55 @@ function CompanionPane() {
           })
         : null,
 
-      // 底部：说明 + 版本号。版本号单独起一行——贴在主机名后面会被省略号一起截掉，
-      // 而排障时第一句要问的恰恰是「你装的是哪个版本」。
+      // 底部：说明 + 版本号/更新提示。版本号单独起一行——贴在主机名后面会被省略号一起截掉，
+      // 而排障时第一句要问的恰恰是「你装的是哪个版本」。点版本号弹出仓库更新提示词。
       jsxs('div', {
         className: 'mt-auto flex flex-col gap-1 text-[0.625rem] leading-relaxed text-(--ui-text-tertiary)',
         children: [
           jsx('div', { children: t('footnote') }),
-          jsx('div', {
-            style: { fontVariantNumeric: 'tabular-nums' },
-            children: status && status.version ? `v${status.version}` : ''
+          jsxs('div', {
+            style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
+            children: [
+              jsx('button', {
+                type: 'button',
+                onClick: () => setUpdateOpen(true),
+                title: t('updateHintTitle'),
+                style: {
+                  border: 'none', background: 'transparent', padding: 0,
+                  color: (update && update.has_update)
+                    ? 'var(--ui-warning, #d99a2b)'
+                    : 'var(--ui-text-tertiary, #8b8b8b)',
+                  font: 'inherit', fontVariantNumeric: 'tabular-nums',
+                  cursor: 'pointer', textDecoration: 'underline',
+                  textUnderlineOffset: 2, textDecorationStyle: 'dotted'
+                },
+                children: status && status.version ? `v${status.version}` : t('updateHintTitle')
+              }),
+              update && update.has_update
+                ? jsx('button', {
+                    type: 'button',
+                    onClick: () => setUpdateOpen(true),
+                    style: {
+                      border: '1px solid var(--ui-warning, #d99a2b)',
+                      borderRadius: 4, background: 'rgba(217,154,43,0.10)',
+                      color: 'var(--ui-warning, #d99a2b)',
+                      fontSize: '0.625rem', lineHeight: 1.4, padding: '0 5px',
+                      cursor: 'pointer'
+                    },
+                    children: t('updateAvailable', { latest: update.latest })
+                  })
+                : null
+            ]
           })
         ]
-      })
+      }),
+      updateOpen
+        ? jsx(UpdateDialog, {
+            t, status, update,
+            onCopy: copy,
+            onClose: () => setUpdateOpen(false)
+          })
+        : null
     ]
   })
 }
@@ -780,7 +934,7 @@ function openPanel() {
       sd.navigate(ROUTE_PATH)
       return
     } catch (exc) {
-      console.warn('[hermes-companion] navigate failed', exc)
+      console.warn('[hermes-mobile-partner] navigate failed', exc)
     }
   }
 
@@ -794,7 +948,7 @@ function openPanel() {
       })
       return
     } catch (exc) {
-      console.warn('[hermes-companion] openWorkspace failed', exc)
+      console.warn('[hermes-mobile-partner] openWorkspace failed', exc)
     }
   }
 
@@ -804,7 +958,7 @@ function openPanel() {
       sd.revealPane(`${ID}:pane`)
       return
     } catch (exc) {
-      console.warn('[hermes-companion] revealPane failed', exc)
+      console.warn('[hermes-mobile-partner] revealPane failed', exc)
     }
   }
 
@@ -832,7 +986,7 @@ export default {
         tunnel: '远程',
         tunnelHint: '外网访问，需要隧道',
         tunnelDown: '隧道未连接',
-        tunnelDownHint: 'cloudflared 未在运行，扫码会失败',
+        tunnelDownHint: '远程隧道未就绪，请点「重新连接」后再生成远程配对码',
         tunnelRetry: '重新连接',
         fixedTag: '固定地址',
         quickTag: '临时地址',
@@ -877,7 +1031,20 @@ export default {
         diagnostic: '诊断信息',
         revoked: '已移除',
         openPanel: '打开移动伴侣面板',
-        footnote: '配对码点「生成配对码」才签发，3 分钟有效、一次一用。两条通道各自独立，手机不会拿到任何 Hermes 票据。'
+        footnote: '配对码点「生成配对码」才签发，3 分钟有效、一次一用。两条通道各自独立，手机不会拿到任何 Hermes 票据。',
+        updateHintTitle: '查看 GitHub 仓库 hermes-mobile-partner插件版本更新',
+        updateAvailable: ({ latest }) => `有新版本 v${latest}`,
+        updateTitle: 'hermes-mobile-partner插件版本更新',
+        updateCurrent: ({ current }) => `当前已安装：v${current}`,
+        updateLatest: ({ latest }) => `GitHub 仓库最新版：v${latest}`,
+        updateRepoLabel: 'GitHub 仓库',
+        updateCopyPrompt: '复制更新提示词',
+        updateCopyCommand: '复制更新命令',
+        updatePrompt: ({ current, latest, repo, command }) =>
+          `请帮我把 Hermes 的 hermes-mobile-partner插件更新到 GitHub 仓库最新版（当前 v${current || '?'}，仓库最新 v${latest || '?'}）。\n` +
+          `仓库地址：${repo}\n` +
+          `请执行：${command}\n` +
+          `若子目录安装失败，请用 hermes plugins install ${repo} --ref <最新提交SHA> 重装，完成后运行 hermes plugins validate plugin/ 并重启网关，确认面板左下角版本号已更新。`
       },
       en: {
         title: 'Hermes Mobile Partner',
@@ -892,7 +1059,7 @@ export default {
         tunnel: 'Remote',
         tunnelHint: 'WAN, needs a tunnel',
         tunnelDown: 'tunnel down',
-        tunnelDownHint: 'cloudflared is not running — scanning will fail',
+        tunnelDownHint: 'Remote tunnel not ready — reconnect before scanning the remote code',
         tunnelRetry: 'Reconnect',
         fixedTag: 'fixed address',
         quickTag: 'temporary address',
@@ -937,7 +1104,20 @@ export default {
         diagnostic: 'Diagnostics',
         revoked: 'Removed',
         openPanel: 'Open Hermes Mobile Partner panel',
-        footnote: 'Codes last 5 minutes and work once. LAN and remote codes are independent; the phone never receives a Hermes ticket.'
+        footnote: 'Codes last 5 minutes and work once. LAN and remote codes are independent; the phone never receives a Hermes ticket.',
+        updateHintTitle: 'Check GitHub updates for the hermes-mobile-partner plugin',
+        updateAvailable: ({ latest }) => `Update v${latest} available`,
+        updateTitle: 'hermes-mobile-partner plugin update',
+        updateCurrent: ({ current }) => `Installed: v${current}`,
+        updateLatest: ({ latest }) => `Latest on GitHub: v${latest}`,
+        updateRepoLabel: 'GitHub repository',
+        updateCopyPrompt: 'Copy update prompt',
+        updateCopyCommand: 'Copy update command',
+        updatePrompt: ({ current, latest, repo, command }) =>
+          `Please update the hermes-mobile-partner plugin to the latest GitHub version (installed v${current || '?'}, latest v${latest || '?'}).\n` +
+          `Repository: ${repo}\n` +
+          `Run: ${command}\n` +
+          `If subdirectory install fails, reinstall with hermes plugins install ${repo} --ref <latest-SHA>, then run hermes plugins validate plugin/ and restart the gateway so the version in the panel footer updates.`
       }
     })
 
@@ -977,7 +1157,7 @@ export default {
       id: 'open',
       area: PALETTE_AREA,
       data: {
-        id: 'hermes-companion.open',
+        id: 'hermes-mobile-partner.open',
         label: ctx.i18n.t('openPanel'),
         keywords: ['companion', 'mobile', 'pair', 'qr', '移动', '配对', '二维码'],
         run: openPanel

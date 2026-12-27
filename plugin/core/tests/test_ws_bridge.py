@@ -75,9 +75,13 @@ class _FakeBroker:
             raise TicketError("GATEWAY_UNAVAILABLE", "网关未就绪（测试注入）")
         return self.endpoint
 
-    def mint(self, purpose: str = "native-http") -> Ticket:
+    def mint(self, purpose: str = "native-http", *, profile: str | None = None) -> Ticket:
         self.minted.append(purpose)
         return Ticket(value="tkt-" + purpose, purpose=purpose, expires_at=time.time() + 30)
+
+
+# `desktop.sessions` 的假 REST 应答故意压慢，用来验证它不堵后续本地帧。
+SLOW_SESSIONS_DELAY = 0.5
 
 
 def make_upstream():
@@ -92,6 +96,16 @@ def make_upstream():
             return None
 
         def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/api/sessions"):
+                time.sleep(SLOW_SESSIONS_DELAY)
+                body = json.dumps({"sessions": [
+                    {"id": "s1", "title": "慢会话", "message_count": 1}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             conn, negotiated = server_accept(self, subprotocols=[GATEWAY_WS_PROTOCOL])
             self.close_connection = True
             records["accepted"] += 1
@@ -330,6 +344,34 @@ class WsBridgeTest(unittest.TestCase):
                 "桥自持方法不该转发到宿主")
         finally:
             workspace._home = original_home
+
+    def test_slow_desktop_call_does_not_block_later_local_frames(self):
+        """慢的 `desktop.*` 代发不得堵住同一条连接上的后续帧。
+
+        真实体感问题：桌面栏目在刷（`desktop.sessions` 等 REST 慢）时，同一连接上
+        的 `workspace.*` / `session.list` 全被读循环串行挡住，界面看起来「卡住不动」。
+        """
+        _, token = self._pair()
+        conn = self._connect(token)
+        self._recv_json(conn)  # ready
+
+        conn.send_text(json.dumps({
+            "jsonrpc": "2.0", "id": 41, "method": "desktop.sessions",
+            "params": {"name": "default", "limit": 5}}))
+        conn.send_text(json.dumps({
+            "jsonrpc": "2.0", "id": 42, "method": "workspace.list",
+            "params": {"path": str(Path.home())}}))
+
+        first = self._recv_json(conn)
+        second = self._recv_json(conn)
+        self.assertEqual(first["id"], 42, "慢的 desktop.sessions 不该排在快帧之前回复")
+        self.assertIn("entries", first["result"])
+        self.assertEqual(second["id"], 41)
+        self.assertEqual(second["result"]["sessions"][0]["id"], "s1",
+                         "desktop.sessions 走 REST 代发，结果照常回给手机")
+        self.assertFalse(any(m.get("method") == "desktop.sessions"
+                             for m in self.records["received"]),
+                         "桥自持方法不得转发给上游")
 
     def test_server_request_round_trip_and_forged_response_dropped(self):
         _, token = self._pair()

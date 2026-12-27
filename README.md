@@ -22,7 +22,7 @@ iPhone / iPad ──dt_ 设备令牌（LAN / 隧道）──► 桥（0.0.0.0:31
 | 宿主 | 桥在哪 | 网关谁拉起 |
 |---|---|---|
 | 桌面 | 插件进程内线程 | Desktop 已持有 |
-| CLI | 独立进程 `hermes-companion up` | `hermes gateway attach --start` |
+| CLI | 独立进程 `hermes-mobile-partner up` | `hermes gateway attach --start` |
 
 ## 仓库结构
 
@@ -48,11 +48,11 @@ hermes plugins install yelter666/HMP-plugin#plugin \
   --ref <40-hex-sha> --yes-deps --enable
 ```
 
-安装后 Hermes 自己把 `plugins/hermes-companion/desktop/` 镜像成
-`desktop-plugins/hermes-companion/` 并写 `.hermes-package.json` 指纹；
+安装后 Hermes 自己把 `plugins/hermes-mobile-partner/desktop/` 镜像成
+`desktop-plugins/hermes-mobile-partner/` 并写 `.hermes-package.json` 指纹；
 只有等不及 Rescan 时才需要下面的本机安装脚本。
 
-**升级**：`hermes plugins update hermes-companion`（走 `git ls-remote`，推 `main` 即生效）。
+**升级**：`hermes plugins update hermes-mobile-partner`（走 `git ls-remote`，推 `main` 即生效）。
 
 ### 通过 Hermes Market 的「+」安装（官方插件市场图形界面）
 
@@ -96,11 +96,11 @@ hermes plugins install 'yelter666/HMP-plugin#plugin' --force --yes-deps --enable
 
 若这台机器的代理对 GitHub 返回 502、图形界面和命令行都 clone 不下来，
 本地已有仓库时可跳过联网：`scripts/install-plugin.sh`（直接装本仓库的 `plugin/` 目录），
-或把本地目录放到 `$HERMES_HOME/plugins/hermes-companion/` 后
-`hermes plugins adopt hermes-companion` 接管为受跟踪安装。
+或把本地目录放到 `$HERMES_HOME/plugins/hermes-mobile-partner/` 后
+`hermes plugins adopt hermes-mobile-partner` 接管为受跟踪安装。
 
 > 本期**不走**官方策展目录（决策与依据见 `docs/distribution.md`）。
-> `catalog/hermes-companion.yaml` 已备好并 pin 到当前版本，契约稳定后再提 PR；
+> `catalog/hermes-mobile-partner.yaml` 已备好并 pin 到当前版本，契约稳定后再提 PR；
 > 在那之前 `hermes plugins search companion` 搜不到我们，这是预期行为，不是装错了。
 
 ## 安装（本机调试快捷方式）
@@ -147,12 +147,12 @@ node ../services/tunnel-enroll-hermes/test/enroll-worker.mjs   # 28 通过（零
 
   脚本取回隧道令牌、写回记录（0600）、重启网关并验证 `/health`，云上不新建任何东西。
 - 面板能开、但点「生成配对码」没有任何反应（两个通道都一样），日志里有
-  `Failed to load plugin 'hermes-companion': No __init__.py in ~/.hermes/plugins/hermes-companion`：
+  `Failed to load plugin 'hermes-mobile-partner': No __init__.py in ~/.hermes/plugins/hermes-mobile-partner`：
   **插件缺 agent 侧入口**。新版 Hermes 的目录插件加载器要求 `plugin.yaml` 同级有 `__init__.py`
-  且暴露 `register(ctx)`；缺它整个插件被判加载失败，`/api/plugins/hermes-companion/*` 不再挂载，
+  且暴露 `register(ctx)`；缺它整个插件被判加载失败，`/api/plugins/hermes-mobile-partner/*` 不再挂载，
   面板还在渲染但每个请求都到不了后端。0.2.5 起已随包发布该文件，升级方式：
-  `hermes plugins update hermes-companion` 后重启 Hermes Desktop（或 ⌘K → Reload desktop plugins）。
-- 面板能开、但顶部一直「桥未启动」且出现 `Plugin not found`：**插件装了没启用**。宿主对未启用插件的 `/api/plugins/<name>/*` 一律回 404，桌面半照样渲染，所以看起来像「桥挂了」。修：`hermes plugins enable hermes-companion`，然后 ⌘K → `Reload desktop plugins`。安装脚本已内置这一步，手动拷贝文件时要自己补。
+  `hermes plugins update hermes-mobile-partner` 后重启 Hermes Desktop（或 ⌘K → Reload desktop plugins）。
+- 面板能开、但顶部一直「桥未启动」且出现 `Plugin not found`：**插件装了没启用**。宿主对未启用插件的 `/api/plugins/<name>/*` 一律回 404，桌面半照样渲染，所以看起来像「桥挂了」。修：`hermes plugins enable hermes-mobile-partner`，然后 ⌘K → `Reload desktop plugins`。安装脚本已内置这一步，手动拷贝文件时要自己补。
 
 ## 远程连接（固定地址）
 
@@ -197,7 +197,7 @@ GUI 应用启动的进程继承不到用户 shell 的 `PATH`，「我明明装�
 
 **User-Agent 是硬要求**：`aimobile.top` 这个 zone 开着浏览器完整性检查，默认 UA
 `Python-urllib/3.x` 会被挡（`403 error code: 1010`）——同一枚凭证用 `curl` 200、用裸 urllib
-403，差别只在 UA。开通器固定发 `Hermes-Companion/<version>`；自建 Worker 换域名时要么
+403，差别只在 UA。开通器固定发 `Hermes-Mobile-Partner/<version>`；自建 Worker 换域名时要么
 沿用这个 UA，要么在 WAF 上为该路由开例外。
 
 ## 面板：两条通道、两张配对码
@@ -226,8 +226,8 @@ GUI 应用启动的进程继承不到用户 shell 的 `PATH`，「我明明装�
 
 ## 目录上架与风险披露
 
-目录条目草案在 `catalog/hermes-companion.yaml`。提交方式： fork `NousResearch/hermes-agent` →
-把该文件放到 `plugin-catalog/hermes-companion.yaml`（`sha` 换成发布提交的 40 位 SHA）→
+目录条目草案在 `catalog/hermes-mobile-partner.yaml`。提交方式： fork `NousResearch/hermes-agent` →
+把该文件放到 `plugin-catalog/hermes-mobile-partner.yaml`（`sha` 换成发布提交的 40 位 SHA）→
 在对应 checkout 跑 `hermes plugins validate plugin --install-deps --json` → 由仓库 owner 提 PR
 等待人审。目录只接受人审条目，没有自助注册；每次改 pin 都是新 PR。
 

@@ -27,7 +27,7 @@ from hermes_companion.hosts.base import HostAdapter  # noqa: E402
 from hermes_companion.pairing import PairingError  # noqa: E402
 from hermes_companion.tickets import TicketBroker  # noqa: E402
 
-PREFIX = "/api/plugins/hermes-companion"
+PREFIX = "/api/plugins/hermes-mobile-partner"
 
 
 class _FakeHost(HostAdapter):

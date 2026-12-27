@@ -14,7 +14,7 @@ PAIRING_TTL_SECONDS = 180     # 出码后 3 分钟内可兑（2026-12-08 由 5 �
 PAIRING_MAX_ATTEMPTS = 5      # 同一码允许的失败次数，超出即作废
 
 # ---- 设备 ----
-DEVICE_LIMIT = 2              # 对齐 DSH：第 3 台挤掉最久未活跃的
+DEVICE_LIMIT = 5              # 最多同时配对 5 台移动设备；第 6 台挤掉最久未活跃的
 DEVICE_TOKEN_PREFIX = "dt_"
 DEVICE_TOKEN_BYTES = 32
 DEVICE_NAME_MAX = 64

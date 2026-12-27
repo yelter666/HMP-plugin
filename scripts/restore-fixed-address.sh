@@ -18,7 +18,7 @@ set -euo pipefail
 
 HERMES_HOME_DIR="${HERMES_HOME:-$HOME/.hermes}"
 STATE_DIR="$HERMES_HOME_DIR/companion"
-CORE="$HERMES_HOME_DIR/plugins/hermes-companion/core"
+CORE="$HERMES_HOME_DIR/plugins/hermes-mobile-partner/core"
 BASE_DOMAIN="${HERMES_TUNNEL_BASE_DOMAIN:-aimobile.top}"
 WANT_NAME="${1:-}"
 

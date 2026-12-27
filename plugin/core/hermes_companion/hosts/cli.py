@@ -3,8 +3,8 @@
 场景：用户只装了 Hermes CLI（`hermes chat`），从没开过 Desktop。
 此时没有插件宿主，桥必须自己是个进程：
 
-    hermes-companion up          # 前台，Ctrl-C 退出
-    hermes-companion up --daemon # 交给 launchd/systemd（P2 接）
+    hermes-mobile-partner up          # 前台，Ctrl-C 退出
+    hermes-mobile-partner up --daemon # 交给 launchd/systemd（P2 接）
 
 网关由 `hermes gateway attach --start` 拉起（官方支持的零配置路径）；
 出码打到终端（ASCII 二维码 + 可点链接）。

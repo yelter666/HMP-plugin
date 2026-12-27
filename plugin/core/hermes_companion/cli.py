@@ -1,4 +1,4 @@
-"""`hermes-companion` 命令（CLI 模式的入口）。
+"""`hermes-mobile-partner` 命令（CLI 模式的入口）。
 
 桌面没开时，用户只有终端：这里负责起桥、出码、管设备。
 P1 只做前台运行；`--daemon`（launchd/systemd）留 P2——常驻要处理日志轮转
@@ -103,7 +103,7 @@ def cmd_diagnostic(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="hermes-companion",
+    parser = argparse.ArgumentParser(prog="hermes-mobile-partner",
                                      description="Hermes移动伴侣桥（CLI 模式）")
     parser.add_argument("--hermes-bin", default="hermes", help="hermes 可执行文件路径")
     sub = parser.add_subparsers(dest="command", required=True)

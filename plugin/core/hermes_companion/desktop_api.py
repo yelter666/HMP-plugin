@@ -25,16 +25,59 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
-from . import workspace
+from . import __version__, workspace
 
 HEADER = "x-hermes-gateway-ticket"
-USER_AGENT = "Hermes-Companion/0.1.0"
+USER_AGENT = f"Hermes-Mobile-Partner/{__version__}"
+
+# 一次桌面调用里多个互不依赖的只读 GET 并发发，把「串行 N 个往返」压成 1 个。
+# 每个请求仍各自取票（一次性票据，见模块头「安全边界」）；池是进程级的，
+# 只跑这些短命读请求，写操作一律保持串行（部分失败要能按顺序上报）。
+_PARALLEL_WORKERS = 8
+_POOL_LOCK = threading.Lock()
+_POOL: ThreadPoolExecutor | None = None
+
+
+def _executor() -> ThreadPoolExecutor:
+    global _POOL
+    with _POOL_LOCK:
+        if _POOL is None:
+            _POOL = ThreadPoolExecutor(max_workers=_PARALLEL_WORKERS,
+                                       thread_name_prefix="hc-desktop")
+        return _POOL
+
+
+def _gather(*thunks: Callable[[], Any]) -> list[Any]:
+    """并发跑若干个独立 GET，按**传入顺序**返回结果。
+
+    失败时抛出「按传入顺序最早那个」异常：与串行调用看到的错误一致，
+    不会因为线程调度把后一个请求的错误抢先报出来。
+    """
+    if not thunks:
+        return []
+    if len(thunks) == 1:
+        return [thunks[0]()]
+    futures = [_executor().submit(fn) for fn in thunks]
+    results: list[Any] = []
+    error: BaseException | None = None
+    for future in futures:
+        try:
+            results.append(future.result())
+        except Exception as exc:  # noqa: BLE001 - 按顺序回抛第一个错误
+            results.append(None)
+            if error is None:
+                error = exc
+    if error is not None:
+        raise error
+    return results
 
 # ---- JSON-RPC 方法名（桥自持）----
 METHOD_PROFILES = "desktop.profiles"
@@ -140,7 +183,7 @@ def error_frame(msg_id: Any, code: str, message: str, method: str) -> dict[str, 
         "error": {
             "code": -32601,
             "message": message,
-            "data": {"code": code, "method": method, "source": "hermes-companion-bridge"},
+            "data": {"code": code, "method": method, "source": "hermes-mobile-partner-bridge"},
         },
     }
 
@@ -310,9 +353,12 @@ def profiles(api_origin: str, mint_ticket: MintTicket, params: dict[str, Any] | 
     点进去看它的 SOUL 与委派路由。这里一次把三样一起带回，页面打开只发一次请求。
     """
     client = _Client(api_origin, mint_ticket, http)
-    listing = client.get("/api/profiles")
+    # 列表与「当前活动 profile」互不依赖：并发取，省一个往返（第三个 soul 依赖 active）。
+    listing, active_raw = _gather(
+        lambda: client.get("/api/profiles"),
+        lambda: client.get("/api/profiles/active"),
+    )
     rows = _rows(listing, "profiles")
-    active_raw = client.get("/api/profiles/active")
     active = ""
     if isinstance(active_raw, dict):
         for key in ("active", "current"):
@@ -344,16 +390,19 @@ def market(api_origin: str, mint_ticket: MintTicket, params: dict[str, Any] | No
     client = _Client(api_origin, mint_ticket, http)
     profile = client.resolve_profile()
     q = {"profile": profile}
-    plugins = [_pick(p, PLUGIN_FIELDS)
-               for p in _rows(client.get("/api/dashboard/plugins", q), "plugins")]
-    plugin_hub = [_pick(p, PLUGIN_HUB_FIELDS)
-                  for p in _rows(client.get("/api/dashboard/plugins/hub", q), "plugins")]
-    skills = [_pick(s, SKILL_FIELDS)
-              for s in _rows(client.get("/api/skills", q), "skills")]
-    skill_hub = [_pick(s, SKILL_HUB_FIELDS)
-                 for s in _rows(client.get("/api/skills/hub/official", q), "skills")]
-    mcp = [_pick(m, MCP_FIELDS)
-           for m in _rows(client.get("/api/mcp/servers", q), "servers")]
+    # 五块内容互不依赖：并发取（原来串行 5 个往返，页面要等 5 个 RTT 才满）。
+    plugins_raw, plugin_hub_raw, skills_raw, skill_hub_raw, mcp_raw = _gather(
+        lambda: client.get("/api/dashboard/plugins", q),
+        lambda: client.get("/api/dashboard/plugins/hub", q),
+        lambda: client.get("/api/skills", q),
+        lambda: client.get("/api/skills/hub/official", q),
+        lambda: client.get("/api/mcp/servers", q),
+    )
+    plugins = [_pick(p, PLUGIN_FIELDS) for p in _rows(plugins_raw, "plugins")]
+    plugin_hub = [_pick(p, PLUGIN_HUB_FIELDS) for p in _rows(plugin_hub_raw, "plugins")]
+    skills = [_pick(s, SKILL_FIELDS) for s in _rows(skills_raw, "skills")]
+    skill_hub = [_pick(s, SKILL_HUB_FIELDS) for s in _rows(skill_hub_raw, "skills")]
+    mcp = [_pick(m, MCP_FIELDS) for m in _rows(mcp_raw, "servers")]
     return {
         "profile": profile,
         "plugins": plugins,
@@ -435,11 +484,14 @@ def routines(api_origin: str, mint_ticket: MintTicket, params: dict[str, Any] | 
     client = _Client(api_origin, mint_ticket, http)
     profile = client.resolve_profile()
     q = {"profile": profile}
-    jobs = [_job_row(j) for j in _rows(client.get("/api/cron/jobs", q), "jobs")]
-    blueprints = [_pick(b, BLUEPRINT_FIELDS)
-                  for b in _rows(client.get("/api/cron/blueprints", q), "blueprints")]
-    targets = [_pick(t, TARGET_FIELDS)
-               for t in _rows(client.get("/api/cron/delivery-targets", q), "targets")]
+    jobs_raw, blueprints_raw, targets_raw = _gather(
+        lambda: client.get("/api/cron/jobs", q),
+        lambda: client.get("/api/cron/blueprints", q),
+        lambda: client.get("/api/cron/delivery-targets", q),
+    )
+    jobs = [_job_row(j) for j in _rows(jobs_raw, "jobs")]
+    blueprints = [_pick(b, BLUEPRINT_FIELDS) for b in _rows(blueprints_raw, "blueprints")]
+    targets = [_pick(t, TARGET_FIELDS) for t in _rows(targets_raw, "targets")]
     return {
         "profile": profile,
         "jobs": jobs,
@@ -785,10 +837,7 @@ def library(api_origin: str, mint_ticket: MintTicket, params: dict[str, Any] | N
     listing = client.get("/api/sessions", {
         "limit": sessions_limit, "order": "recent", "profile": profile,
     })
-    sessions: list[dict[str, Any]] = []
-    items: list[dict[str, Any]] = []
-    seen_paths: set[str] = set()
-    truncated = False
+    eligible: list[tuple[str, dict[str, Any]]] = []
     for row in _rows(listing, "sessions"):
         if not isinstance(row, dict):
             continue
@@ -797,14 +846,24 @@ def library(api_origin: str, mint_ticket: MintTicket, params: dict[str, Any] | N
         sid = row.get("id")
         if not isinstance(sid, str) or not sid:
             continue
-        meta = _session_meta(row)
-        sessions.append(meta)
-        messages_raw = client.get(
+        eligible.append((sid, row))
+    # 每个会话的消息都要各自一个 GET：原来串行 N 个往返（默认 10、最多 30），
+    # 现在一次并发取回；候选提取、去重与截断仍按原顺序走，结果与串行完全一致。
+    message_raws = _gather(*[
+        (lambda sid=sid: client.get(
             f"/api/sessions/{urllib.parse.quote(sid, safe='')}/messages",
             {"order": "oldest", "include_compacted": "true",
              "profile": profile, "limit": LIBRARY_MESSAGE_LIMIT},
-            allow_404=True,
-        )
+            allow_404=True))
+        for sid, _row in eligible
+    ])
+    sessions: list[dict[str, Any]] = []
+    items: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    truncated = False
+    for (sid, row), messages_raw in zip(eligible, message_raws):
+        meta = _session_meta(row)
+        sessions.append(meta)
         messages = messages_raw.get("messages") if isinstance(messages_raw, dict) else []
         candidates = [c for c in extract_candidates(messages) if c not in seen_paths]
         if not candidates:
@@ -942,23 +1001,30 @@ def profile_detail(api_origin: str, mint_ticket: MintTicket,
     row = _find_profile_row(client, name)
     quoted = urllib.parse.quote(name, safe="")
     q = {"profile": name}
-    soul_raw = client.get(f"/api/profiles/{quoted}/soul", scope=name)
+    # 十块属性互不依赖：并发取（原来串行 10 个往返，智能体详情页要等满 10 个 RTT）。
+    (soul_raw, skills_raw, toolsets_raw, mcp_raw, plugins_raw, routines_raw,
+     memory_raw, usage_raw, platforms_raw, models_raw) = _gather(
+        lambda: client.get(f"/api/profiles/{quoted}/soul", scope=name),
+        lambda: client.get("/api/skills", q, scope=name),
+        lambda: client.get("/api/tools/toolsets", q, scope=name),
+        lambda: client.get("/api/mcp/servers", q, scope=name),
+        lambda: client.get("/api/dashboard/plugins", q, scope=name),
+        lambda: client.get("/api/cron/jobs", q, scope=name),
+        lambda: client.get("/api/memory", q, scope=name),
+        lambda: client.get("/api/analytics/usage", q, scope=name),
+        lambda: client.get("/api/messaging/platforms", q, scope=name),
+        lambda: client.get("/api/model/options", q, scope=name),
+    )
     soul = {
         "name": name,
         "content": str(soul_raw.get("content") or "") if isinstance(soul_raw, dict) else "",
         "exists": bool(soul_raw.get("exists")) if isinstance(soul_raw, dict) else False,
     }
-    skills = [_pick(s, SKILL_FIELDS)
-              for s in _rows(client.get("/api/skills", q, scope=name), "skills")]
-    toolsets = [_pick(t, TOOLSET_FIELDS)
-                for t in _rows(client.get("/api/tools/toolsets", q, scope=name), "toolsets")]
-    mcp = [_pick(m, MCP_FIELDS)
-           for m in _rows(client.get("/api/mcp/servers", q, scope=name), "servers")]
-    plugins = [_pick(p, PLUGIN_FIELDS)
-               for p in _rows(client.get("/api/dashboard/plugins", q, scope=name), "plugins")]
-    routines = [_pick(j, AGENT_JOB_FIELDS)
-                for j in _rows(client.get("/api/cron/jobs", q, scope=name), "jobs")]
-    memory_raw = client.get("/api/memory", q, scope=name)
+    skills = [_pick(s, SKILL_FIELDS) for s in _rows(skills_raw, "skills")]
+    toolsets = [_pick(t, TOOLSET_FIELDS) for t in _rows(toolsets_raw, "toolsets")]
+    mcp = [_pick(m, MCP_FIELDS) for m in _rows(mcp_raw, "servers")]
+    plugins = [_pick(p, PLUGIN_FIELDS) for p in _rows(plugins_raw, "plugins")]
+    routines = [_pick(j, AGENT_JOB_FIELDS) for j in _rows(routines_raw, "jobs")]
     memory: dict[str, Any] = {}
     if isinstance(memory_raw, dict):
         memory = _pick(memory_raw, ("active", "builtin_files"))
@@ -967,18 +1033,13 @@ def profile_detail(api_origin: str, mint_ticket: MintTicket,
             for p in (memory_raw.get("providers") or [])
             if isinstance(p, dict) and (p.get("name") or p.get("id"))
         ]
-    usage_raw = client.get("/api/analytics/usage", q, scope=name)
     totals_raw = usage_raw.get("totals") if isinstance(usage_raw, dict) else {}
     usage = {
         "totals": _pick(totals_raw if isinstance(totals_raw, dict) else {}, USAGE_FIELDS),
         "period_days": usage_raw.get("period_days") if isinstance(usage_raw, dict) else None,
     }
-    platforms_raw = client.get("/api/messaging/platforms", q, scope=name)
-    platforms = [_pick(p, PLATFORM_FIELDS)
-                 for p in _rows(platforms_raw, "platforms")]
-    models_raw = client.get("/api/model/options", q, scope=name)
-    providers = [_pick(p, MODEL_PROVIDER_FIELDS)
-                 for p in _rows(models_raw, "providers")]
+    platforms = [_pick(p, PLATFORM_FIELDS) for p in _rows(platforms_raw, "platforms")]
+    providers = [_pick(p, MODEL_PROVIDER_FIELDS) for p in _rows(models_raw, "providers")]
     return {
         "profile": row,
         "soul": soul,

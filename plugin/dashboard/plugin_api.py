@@ -1,4 +1,4 @@
-"""Hermes移动伴侣 —— 插件后端（`/api/plugins/hermes-companion/*`）。
+"""Hermes移动伴侣 —— 插件后端（`/api/plugins/hermes-mobile-partner/*`）。
 
 这是「桌面宿主适配器」的薄壳：所有逻辑在 core/hermes_companion 里，
 本文件只做三件事：
@@ -55,7 +55,10 @@ def service() -> CompanionService:
     global _service
     if _service is None:
         home = _hermes_home()
-        _service = CompanionService(DesktopHost(home), hermes_home=home)
+        # 网关热重载本文件时会重新执行模块体；走 shared_service 复用同进程
+        # 同一 HERMES_HOME 的那份运行时，避免两个 TunnelManager 互相看不到状态。
+        from hermes_companion.runtime import shared_service
+        _service = shared_service(DesktopHost(home), hermes_home=home)
     return _service
 
 
@@ -119,5 +122,5 @@ _schedule_auto_resume()
 def health() -> dict:
     """插件自身存活探针：宿主是否加载了本文件、core 是否可用。"""
     svc = service()
-    return {"ok": True, "plugin": "hermes-companion", "host_kind": svc.host.kind,
+    return {"ok": True, "plugin": "hermes-mobile-partner", "host_kind": svc.host.kind,
             "core_dir": str(_CORE_DIR)}

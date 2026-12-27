@@ -1,4 +1,4 @@
-# 待提交到 NousResearch/hermes-agent 的 plugin-catalog/hermes-companion.yaml
+# 待提交到 NousResearch/hermes-agent 的 plugin-catalog/hermes-mobile-partner.yaml
 #
 # ⚠️ 本期不提交（2026-12-08 决策）：分发走「Git 直装 + 应用内引导」，
 # 见 docs/distribution.md。目录的价值是「陌生用户能搜到」，而我们的获客路径是
@@ -11,7 +11,7 @@
 #
 # 目录条目不是自助注册：由插件仓库 owner 向 hermes-agent 提 PR，维护者人审合并。
 # 合入后 docs 构建会把目录发布成 live JSON，用户无需升级 Hermes 即可搜到。
-name: hermes-companion
+name: hermes-mobile-partner
 repo: https://github.com/yelter666/HMP-plugin
 sha: fe9cf8e9585b88dfa4ca54a9d9b5bfa53024df19
 subdir: plugin

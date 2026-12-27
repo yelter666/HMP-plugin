@@ -9,8 +9,8 @@ set -euo pipefail
 
 SRC_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HERMES_HOME_DIR="${HERMES_HOME:-$HOME/.hermes}"
-DEST_ROOT="$HERMES_HOME_DIR/plugins/hermes-companion"
-DESKTOP_ROOT="$HERMES_HOME_DIR/desktop-plugins/hermes-companion"
+DEST_ROOT="$HERMES_HOME_DIR/plugins/hermes-mobile-partner"
+DESKTOP_ROOT="$HERMES_HOME_DIR/desktop-plugins/hermes-mobile-partner"
 
 if [ ! -f "$SRC_ROOT/plugin/plugin.yaml" ]; then
   echo "找不到 plugin/plugin.yaml，请从仓库根目录运行" >&2
@@ -41,7 +41,7 @@ echo "✓ desktop 半 → $DESKTOP_ROOT/plugin.js"
 # 3) 版本指纹：桌面端据此判断副本是否过期
 cat > "$DESKTOP_ROOT/.hermes-package.json" <<JSON
 {
-  "package": "hermes-companion",
+  "package": "hermes-mobile-partner",
   "source": "$DEST_ROOT/desktop",
   "sourceMtimeMs": $(python3 -c "import os,sys; print(os.path.getmtime(sys.argv[1])*1000)" "$SRC_ROOT/plugin/desktop/plugin.js")
 }
@@ -70,13 +70,13 @@ fi
 #      404 Plugin not found —— 面板能渲染（桌面半在），但所有 REST 全挂，
 #      表现为「桥未启动 + Plugin not found」，极难自查。这里补上，幂等。
 if command -v hermes >/dev/null 2>&1; then
-  if hermes plugins enable hermes-companion >/dev/null 2>&1; then
-    echo "✓ 插件已启用（hermes plugins enable hermes-companion）"
+  if hermes plugins enable hermes-mobile-partner >/dev/null 2>&1; then
+    echo "✓ 插件已启用（hermes plugins enable hermes-mobile-partner）"
   else
-    echo "⚠ 自动启用失败，请手动执行：hermes plugins enable hermes-companion"
+    echo "⚠ 自动启用失败，请手动执行：hermes plugins enable hermes-mobile-partner"
   fi
 else
-  echo "⚠ 未找到 hermes 命令，装好后请执行：hermes plugins enable hermes-companion"
+  echo "⚠ 未找到 hermes 命令，装好后请执行：hermes plugins enable hermes-mobile-partner"
 fi
 
 cat <<'NEXT'

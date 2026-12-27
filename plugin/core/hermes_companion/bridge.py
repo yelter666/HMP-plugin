@@ -123,6 +123,14 @@ _LOCAL_METHODS: dict[str, Any] = {
     workspace.PUT_METHOD: workspace.write_file,
 }
 
+# 本地方法（`desktop.*` REST 代发 / `session.delete` / workspace 文件 IO）的并发上限。
+# 手机→上游那条读循环只该做转发、策略判定与补帧这类微秒级的事：一旦把一次 REST
+# 代发（例如 `desktop.sessions` 要等网关 `GET /api/sessions`）放在读线程里同步做，
+# 同一条连接上排在它后面的帧全部干等——实测就是「桌面栏目在刷、会话列表却不动」。
+# 所以这些慢方法一律丢给后台线程答，回帧靠 `WsConn` 自带的写锁保证不交错。
+# 上限只挡线程数；满了之后退回读线程同步答（宁可这一条慢，也不无限起线程）。
+_LOCAL_OFFLOAD_WORKERS = 8
+
 
 @dataclass
 class BridgeConfig:
@@ -161,6 +169,8 @@ class BridgeState:
         self.tunnel_addr = ""
         self.started_at = time.time()
         self.lock = threading.RLock()
+        # 慢本地方法的并发名额（见 _LOCAL_OFFLOAD_WORKERS）。
+        self.local_slots = threading.BoundedSemaphore(_LOCAL_OFFLOAD_WORKERS)
         self._last_flush = time.time()
         # 降级码的取值口。桥自己不知道隧道/上游的状态，由 CompanionService
         # 注入；未注入时（单测直接构造 BridgeState）不影响 health 的其余字段。
@@ -173,7 +183,7 @@ class BridgeState:
     def health(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "ok": True,
-            "service": "hermes-companion-bridge",
+            "service": "hermes-mobile-partner-bridge",
             "version": __version__,
             "protocol": PROTOCOL_VERSION,
             "install_id": self.install_id,
@@ -566,6 +576,9 @@ class _Handler(BaseHTTPRequestHandler):
         桌面四栏目的 `desktop.*`（智能体 / Hermes Market / 资源库 / 例行任务）同理，
         全部走 REST 代发（见 `desktop_api.py`）。
 
+        除 `stream.replay` 外都交给后台线程答（`_serve_offloaded`）：它们要么打 REST、
+        要么读盘，留在读循环里会把后续帧全堵住。
+
         返回 True 表示这一帧已经处理完毕（无论成功还是报错），调用方跳过转发。
         非本地方法原样返回 False，交给策略层。
         """
@@ -580,27 +593,58 @@ class _Handler(BaseHTTPRequestHandler):
         params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
 
         if method == "stream.replay":
+            # 补帧只读内存里的缓冲，必须原地答：它是断线重连后的第一帧，
+            # 排队等后台线程反而把恢复时间拖长。
             return self._serve_stream_replay(msg_id, params, conn, session, state)
 
         if method == "session.delete":
-            return self._serve_session_delete(msg_id, params, conn, state)
+            return self._serve_offloaded(
+                state, conn, lambda: self._serve_session_delete(msg_id, params, conn, state))
 
         if desktop_api.is_desktop_method(method):
-            return self._serve_desktop(msg_id, method, params, conn, state)
+            return self._serve_offloaded(
+                state, conn,
+                lambda: self._serve_desktop(msg_id, method, params, conn, state))
 
         handler = _LOCAL_METHODS.get(method)
         if handler is None:
             return False
 
-        try:
-            frame = {"jsonrpc": "2.0", "id": msg_id, "result": handler(params)}
-        except workspace.WorkspaceError as exc:
-            frame = workspace.error_frame(msg_id, exc, method)
-            state.stats.inc("denied")
-        except Exception:  # noqa: BLE001 - 读文件失败不该拖垮整条连接
-            frame = workspace.error_frame(
-                msg_id, workspace.WorkspaceError("PATH_UNREADABLE", "文件读取失败"), method)
-        conn.send_text(json.dumps(frame, ensure_ascii=False))
+        def answer_local() -> None:
+            try:
+                frame = {"jsonrpc": "2.0", "id": msg_id, "result": handler(params)}
+            except workspace.WorkspaceError as exc:
+                frame = workspace.error_frame(msg_id, exc, method)
+                state.stats.inc("denied")
+            except Exception:  # noqa: BLE001 - 读文件失败不该拖垮整条连接
+                frame = workspace.error_frame(
+                    msg_id, workspace.WorkspaceError("PATH_UNREADABLE", "文件读取失败"), method)
+            conn.send_text(json.dumps(frame, ensure_ascii=False))
+
+        return self._serve_offloaded(state, conn, answer_local)
+
+    def _serve_offloaded(self, state: BridgeState, conn, work: Callable[[], None]) -> bool:
+        """把一条本地方法交给后台线程答（名额满时退回当前线程同步答）。
+
+        工作线程里发送失败的异常（手机已经走了）在这里吞掉：那是常态，不是错误，
+        也不该以堆栈形式污染 `hermes-gateway` 的日志。
+        """
+        if not state.local_slots.acquire(blocking=False):
+            try:
+                work()
+            except (WSClosed, WSError, OSError, ValueError):
+                pass
+            return True
+
+        def run() -> None:
+            try:
+                work()
+            except (WSClosed, WSError, OSError, ValueError):
+                pass
+            finally:
+                state.local_slots.release()
+
+        threading.Thread(target=run, name="hc-local", daemon=True).start()
         return True
 
     def _serve_stream_replay(self, msg_id, params: dict[str, Any], conn,
@@ -875,7 +919,7 @@ class BridgeServer:
         if self._thread and self._thread.is_alive():
             return self.port
         self._thread = threading.Thread(target=self._httpd.serve_forever,
-                                        name="hermes-companion-bridge", daemon=True)
+                                        name="hermes-mobile-partner-bridge", daemon=True)
         self._thread.start()
         return self.port
 

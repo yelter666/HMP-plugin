@@ -155,7 +155,7 @@ def error_frame(msg_id: Any, exc: WorkspaceError, method: str = METHOD) -> dict[
         "error": {
             "code": -32602,
             "message": exc.message,
-            "data": {"code": exc.code, "method": method, "source": "hermes-companion-bridge"},
+            "data": {"code": exc.code, "method": method, "source": "hermes-mobile-partner-bridge"},
         },
     }
 

@@ -3,10 +3,10 @@
 事故（2026-12-13）：新版 `hermes_cli/plugins_loader.py::_load_directory_module`
 要求 `plugin.yaml` 同级有 `__init__.py`，缺失时抛
 
-    FileNotFoundError: No __init__.py in ~/.hermes/plugins/hermes-companion
+    FileNotFoundError: No __init__.py in ~/.hermes/plugins/hermes-mobile-partner
 
 插件整体被判加载失败（启动日志 `60 found, 57 enabled`），`/api/plugins/
-hermes-companion/*` 因此不再挂载；面板照常渲染，但每个请求都到不了后端，
+hermes-mobile-partner/*` 因此不再挂载；面板照常渲染，但每个请求都到不了后端，
 表现是「生成配对码」点了没有任何反应。三个文件都没动过，坏的是宿主契约。
 
 这条测试把「能被宿主加载」的四个硬条件钉在仓库里，升级再撞同样的墙时先红：

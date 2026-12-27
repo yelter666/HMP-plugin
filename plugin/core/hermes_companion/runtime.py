@@ -37,6 +37,29 @@ def detect_lan_ip() -> str:
         return "127.0.0.1"
 
 
+# 同进程内的 CompanionService 单例（按 HERMES_HOME 分桶）。
+#
+# 网关热重载 dashboard/plugin_api.py 时会用新的模块名重新执行一次模块体：
+# 若每次都新建 CompanionService，就会同时存在两个 TunnelManager —— 一个握着
+# cloudflared 子进程，另一个的 status 里 running=false，面板于是误报
+# 「cloudflared 未在运行，扫码会失败」，而远程扫码其实能用。
+# 构造器本身保持独立（单测需要同 home 建两个实例验证单机单桥），
+# 只有网关插件的入口改走 shared_service。
+_SERVICES: dict[str, "CompanionService"] = {}
+
+
+def shared_service(host: HostAdapter, *, hermes_home: Path | None = None,
+                   hermes_bin: str | None = None) -> "CompanionService":
+    """同一进程、同一个 HERMES_HOME 只装配一份运行时。"""
+    key = str(Path(hermes_home or host.hermes_home).resolve())
+    existing = _SERVICES.get(key)
+    if existing is not None and existing.host.kind == host.kind:
+        return existing
+    svc = CompanionService(host, hermes_home=hermes_home, hermes_bin=hermes_bin)
+    _SERVICES[key] = svc
+    return svc
+
+
 class CompanionService:
     """一个 Hermes 主机的移动伴侣运行时。"""
 

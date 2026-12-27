@@ -175,3 +175,14 @@ class SingleBridgeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_shared_service_reuses_one_runtime_per_home(tmp_path):
+    """网关热重载 plugin_api.py 后，同 home 只能有一份 CompanionService。"""
+    from hermes_companion.runtime import shared_service
+
+    first = shared_service(_Host(tmp_path), hermes_home=tmp_path)
+    second = shared_service(_Host(tmp_path), hermes_home=tmp_path)
+    assert first is second
+    other = tmp_path / "other"
+    assert shared_service(_Host(other), hermes_home=other) is not first

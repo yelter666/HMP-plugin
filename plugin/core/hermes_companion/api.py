@@ -1,4 +1,4 @@
-"""FastAPI 路由工厂：插件后端（/api/plugins/hermes-companion/*）直接挂载。
+"""FastAPI 路由工厂：插件后端（/api/plugins/hermes-mobile-partner/*）直接挂载。
 
 core 其余模块不依赖 fastapi —— 这里延迟 import，保证纯 stdlib 环境
 （测试、CLI 无 web 依赖时）仍可 import 整个包。
@@ -167,5 +167,14 @@ def build_router(service: CompanionService):
         # 诊断包含地址、版本、计数与脱敏日志尾部：只给本机。
         _ensure_local(request)
         return service.diagnostic()
+
+    @router.get("/update")
+    def update(request: Request) -> dict[str, Any]:
+        """GitHub 仓库版本检查（只读、缓存、离线降级）：供面板左下角更新提示用。"""
+        _ensure_local(request)
+        from . import __version__
+        from .updates import check_update
+
+        return check_update(__version__)
 
     return router

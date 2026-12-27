@@ -5,10 +5,10 @@
 Hermes 升级后，`hermes_cli/plugins_loader.py` 的 `_load_directory_module()`
 要求 `plugin.yaml` 同级必须有 `__init__.py`，否则直接
 
-    FileNotFoundError: No __init__.py in ~/.hermes/plugins/hermes-companion
+    FileNotFoundError: No __init__.py in ~/.hermes/plugins/hermes-mobile-partner
 
 于是整个插件被判加载失败（启动日志 `60 found, 57 enabled`），连带
-`/api/plugins/hermes-companion/*` 不再挂载——面板还在渲染，但每次请求都拿不到
+`/api/plugins/hermes-mobile-partner/*` 不再挂载——面板还在渲染，但每次请求都拿不到
 后端，用户看到的就是「点生成配对码没有任何反应」。
 
 旧版宿主只扫描 `dashboard/manifest.json` 就能挂面板后端，所以这个文件此前一直是

@@ -22,7 +22,7 @@
 | 上架后怎么升级？ | **只能靠向 `hermes-agent` 提 SHA-bump PR**，目录明令禁止插件自带自更新器 |
 | 本期走哪条？ | **B + D**：Git 直装做安装/升级主路径，App 内提示词做兜底引导 |
 | 为什么不上目录？ | 目录更新受制于外部人审（每次发版等 PR 合并），而 B 推 `main` 即生效；插件仍在快速迭代期，先保住发版速度 |
-| 什么时候再上目录？ | 插件契约稳定、发版频率降到月度以下时，把 `catalog/hermes-companion.yaml` 提 PR 即可（条目已写好并 pin 到 0.1.9） |
+| 什么时候再上目录？ | 插件契约稳定、发版频率降到月度以下时，把 `catalog/hermes-mobile-partner.yaml` 提 PR 即可（条目已写好并 pin 到 0.1.9） |
 
 一句话：**安装与升级都收敛到 `hermes plugins install yelter666/HMP-plugin#plugin` 这一条命令**，
 App 内的提示词直接把这行命令交给桌面端 Hermes 执行，用户不需要知道 GitHub、也不需要下载 zip。
@@ -31,7 +31,7 @@ App 内的提示词直接把这行命令交给桌面端 Hermes 执行，用户�
 
 | 渠道 | 承担什么 | 具体形态 |
 |---|---|---|
-| **B · Git 直装** | 安装 + 升级的唯一真源 | `hermes plugins install yelter666/HMP-plugin#plugin`；升级 `hermes plugins update hermes-companion`（走 `git ls-remote`，推 `main` 即生效） |
+| **B · Git 直装** | 安装 + 升级的唯一真源 | `hermes plugins install yelter666/HMP-plugin#plugin`；升级 `hermes plugins update hermes-mobile-partner`（走 `git ls-remote`，推 `main` 即生效） |
 | **D · 应用内引导** | 让不会开终端的用户也能装 | App 启动页第 2 步的「复制提示词」卡片，文案里已写死上面那条命令，粘给桌面端 Hermes 即可 |
 
 ### 0.2 为什么不选 A / C（决策依据）
@@ -71,13 +71,13 @@ App 内的提示词直接把这行命令交给桌面端 Hermes 执行，用户�
 
 **用户操作**：桌面端「技能与工具 → 插件」里搜 `companion`，或
 ```bash
-hermes plugins install hermes-companion
+hermes plugins install hermes-mobile-partner
 ```
 
 **我们做什么**：向 `NousResearch/hermes-agent` 提 PR，新增
-`plugin-catalog/hermes-companion.yaml`（草稿已在 `catalog/hermes-companion.yaml`）。
+`plugin-catalog/hermes-mobile-partner.yaml`（草稿已在 `catalog/hermes-mobile-partner.yaml`）。
 
-**升级**：改 pin SHA → 新 PR → 合入 → 用户 `hermes plugins update hermes-companion`。
+**升级**：改 pin SHA → 新 PR → 合入 → 用户 `hermes plugins update hermes-mobile-partner`。
 
 | 维度 | 评价 |
 |---|---|
@@ -130,7 +130,7 @@ README 里已经写了这条路径（`README.md:47`），且 `#subdir` 语法经
 | 输入 | `resolvePluginGitUrl` | `probePluginRepo` | 安装结果 |
 |---|---|---|---|
 | `https://github.com/yelter666/HMP-plugin` | `subdir: null` | ❌ 上述报错 | — |
-| `https://github.com/yelter666/HMP-plugin#plugin` | `subdir: "plugin"` | ✅ agent+desktop，sha 取到 HEAD | ✅ 落到 `desktop-plugins/hermes-companion/plugin.js`（46,957 B） |
+| `https://github.com/yelter666/HMP-plugin#plugin` | `subdir: "plugin"` | ✅ agent+desktop，sha 取到 HEAD | ✅ 落到 `desktop-plugins/hermes-mobile-partner/plugin.js`（46,957 B） |
 | `https://github.com/yelter666/HMP-plugin/tree/main/plugin` | `subdir: "plugin"` | ✅ 同上 | ✅ 同上 |
 | `yelter666/HMP-plugin/plugin` | `subdir: "plugin"` | ✅ 同上 | ✅ 同上 |
 
@@ -155,8 +155,8 @@ README 里已经写了这条路径（`README.md:47`），且 `#subdir` 语法经
 ### 渠道 C · 官网下载插件包 → `file://` 安装 — **兜底渠道**
 
 ```bash
-# 用户下载 hermes-companion-0.1.9.zip 解压后：
-hermes plugins install file:///Users/<user>/Downloads/hermes-companion-0.1.9
+# 用户下载 hermes-mobile-partner-0.1.9.zip 解压后：
+hermes plugins install file:///Users/<user>/Downloads/hermes-mobile-partner-0.1.9
 ```
 
 源码确认支持：`source = "catalog" if catalog_name else ("local" if identifier.startswith("file://") else "url")`（`plugins_cmd_install.py:615`）。
@@ -183,7 +183,7 @@ hermes plugins install file:///Users/<user>/Downloads/hermes-companion-0.1.9
 
 ```text
 请帮我在 Hermes 桌面端安装并配置「Hermes移动伴侣」插件…
-1) 安装或更新插件 hermes-companion（若已存在则升级到最新版）；
+1) 安装或更新插件 hermes-mobile-partner（若已存在则升级到最新版）；
 2) 在「技能与工具 → 插件」里打开「Hermes移动伴侣」的「桌面」开关；
 3) 打开它的插件面板，连接方式选「局域网」，点开始；
 ```
@@ -240,9 +240,9 @@ released: 2026-12-08
 min_hermes: ">=0.23"
 artifacts:
   git: https://github.com/yelter666/HMP-plugin
-  bundle: https://www.szhongchen.cn/download/hermes-companion-0.1.9.zip
+  bundle: https://www.szhongchen.cn/download/hermes-mobile-partner-0.1.9.zip
   bundle_sha256: <64位 hex>
-notes_url: https://www.szhongchen.cn/hermes-companion/changelog
+notes_url: https://www.szhongchen.cn/hermes-mobile-partner/changelog
 ```
 
 硬约束（源码强制）：
@@ -260,9 +260,9 @@ notes_url: https://www.szhongchen.cn/hermes-companion/changelog
 ### 已完成
 1. **B 渠道可用**：`hermes plugins install yelter666/HMP-plugin#plugin` 经源码确认走 `#subdir` 分支，安装后是 tracked git install，`check-updates` 用 `git ls-remote` 比对 `main`。
 2. **D 渠道写死命令**：`PairingView.installPrompt` 第 1 条已改为
-   `hermes plugins install yelter666/HMP-plugin#plugin`（+ 已装则 `hermes plugins update hermes-companion`），
+   `hermes plugins install yelter666/HMP-plugin#plugin`（+ 已装则 `hermes plugins update hermes-mobile-partner`），
    桌面端 Hermes 拿到就能直接执行，不必去市场里搜一个搜不到的名字。
-3. **排障卡同步**：启动页「找不到插件？」把原来的 `~/.hermes/plugins/hermes-companion` 目录提示换成可执行的安装命令。
+3. **排障卡同步**：启动页「找不到插件？」把原来的 `~/.hermes/plugins/hermes-mobile-partner` 目录提示换成可执行的安装命令。
 4. **握手版本闸门**：App 读桥 `/health` 的 `version`，低于 `PluginVersion.minimum`（0.1.9）直接拒绝配对并提示升级，
    避免「旧桥 + 新 App」静默不兼容。
 
@@ -276,13 +276,13 @@ hermes plugins validate plugin/
 # 4. 提交并推送
 git commit -am "feat(...): ..." && git push origin main
 # 5. 用户侧升级（推 main 后即生效）
-hermes plugins update hermes-companion
+hermes plugins update hermes-mobile-partner
 ```
 > 若某次改了 App 依赖的桥契约（新 RPC、新语义），必须同时抬 `PluginVersion.minimum`，
 > 并在第 6 节兼容矩阵里加一行。
 
 ### 未来再考虑（触发条件明确，不主动做）
-- **A 目录**：插件契约连续两个版本无破坏性变更、发版频率降到月度以下时，把 `catalog/hermes-companion.yaml` 提 PR。
+- **A 目录**：插件契约连续两个版本无破坏性变更、发版频率降到月度以下时，把 `catalog/hermes-mobile-partner.yaml` 提 PR。
 - **C 官网包**：出现「内网隔离 / 无法访问 GitHub」的真实用户需求时再做。
 
 ---
@@ -291,10 +291,11 @@ hermes plugins update hermes-companion
 
 | App（iOS） | 插件 | Hermes | 契约变更 | 说明 |
 |---|---|---|---|---|
+| 0.6.x | **0.2.9** | ≥ 0.23 | 无（性能优化 + 插件更名，向后兼容） | 桥把慢本地方法（`desktop.*` REST 代发、`session.delete`、`workspace.*` 文件 IO）移出手机→上游读循环，改由后台线程（上限 8）应答——一条慢请求不再堵住同一连接上后续的帧；`desktop.profiles` / `desktop.market` / `desktop.routines` / `desktop.profile` / `desktop.library` 里互不依赖的只读 GET 改为并发发出（智能体详情 10 个往返→1 个、Hermes Market 5 个→1 个、资源库每会话各一次→1 批），每请求仍各自取票，返回字段与错误语义不变；REST 请求 User-Agent 跟随包版本。另含：插件注册名统一为 `hermes-mobile-partner`、默认设备上限 5（第 6 台挤掉最久未活跃）、远程隧道状态误报修复（命名隧道不因 25s 未注册就被杀、运行时按 HERMES_HOME 复用）。旧 App 无需改动，不抬 `PluginVersion.minimum` |
 | 0.6.x | **0.2.8** | ≥ 0.23 | 扩展 `desktop.*` 并透传 profile（多智能体会话作用域） | 智能体栏目补齐写操作（`desktop.profile.create/update/delete/skill/toolset`，改名改色经短 WS `profiles.configure`）；例行任务新增 `desktop.routine.update`（`PUT /api/cron/jobs/{id}?profile=`），任务行透出 `live`/`no_agent`/`script`/`catch_up`/`context_from`；**profile 透传**：`session.create/resume/history/events.since/prompt.submit/interrupt/close/delete` 与 `session.list` 放行并校验 `profile`（`^[a-z0-9][a-z0-9_-]{0,47}$`），票据按 profile 取值，REST 删除 GET/DELETE 同作用域；新增 `desktop.sessions`（`GET /api/sessions?profile=&order=recent`，过滤 archived/hidden）——上游 WS `session.list {scope:"stored", profile}` 对非默认 profile 恒空，只能走 REST。旧 App 忽略新方法；0.6.0 起 App 抬 `PluginVersion.minimum` 到 0.2.8，旧桥握手直接提示升级 |
 | 0.5.x | **0.2.7** | ≥ 0.23 | 新增桥自持 `desktop.*` JSON-RPC（智能体 / Hermes Market / 资源库 / 例行任务） | 桥用一次性 `native-http` 票据代发网关 REST：`desktop.profiles`（`/api/profiles*`、SOUL）、`desktop.market`（dashboard 插件、技能、技能中心、MCP，含 `market.search/toggle/install/uninstall`）、`desktop.library`（聚合最近会话消息产物并经 `workspace.list_artifacts` 核验）、`desktop.routines`（cron jobs / blueprints / runs / 暂停·恢复·触发·取消·删除·新建）。旧 App 忽略；0.5.0 起 App 抬 `PluginVersion.minimum` 到 0.2.7，旧桥握手直接提示升级 |
 | 1.0.x | **0.2.6** | ≥ 0.23 | 无（面板提示补齐） | 远程卡片在「没有开通凭据」时不再静默只给临时地址：`/status` 的 `tunnel` 增加 `provision_blocked`（明确缺哪个键、写进哪个文件），面板据此显示「配置开通凭据」入口，点一下就能看到后端给出的缺失项。`can_provision` 收紧为与 `provisioner_from()` 同条件（只有 CF API Token、没有 Account ID 不再算可开通）。仅增字段与文案，旧客户端忽略 |
-| 1.0.x | **0.2.5** | ≥ 0.23 | 无（纯加固，面板出码恢复） | 补 `plugin/__init__.py`：新版 Hermes 的目录插件加载器要求 `plugin.yaml` 同级有 `__init__.py` + `register(ctx)`，缺失时插件整体加载失败、`/api/plugins/hermes-companion/*` 不再挂载，面板点「生成配对码」无反应。纯宿主适配，无 RPC、无握手、无配对语义变化；旧宿主忽略该文件 |
+| 1.0.x | **0.2.5** | ≥ 0.23 | 无（纯加固，面板出码恢复） | 补 `plugin/__init__.py`：新版 Hermes 的目录插件加载器要求 `plugin.yaml` 同级有 `__init__.py` + `register(ctx)`，缺失时插件整体加载失败、`/api/plugins/hermes-mobile-partner/*` 不再挂载，面板点「生成配对码」无反应。纯宿主适配，无 RPC、无握手、无配对语义变化；旧宿主忽略该文件 |
 | 1.0.x | **0.2.4** | ≥ 0.23 | 无（新增可选 `stream.replay`，向后兼容） | 桥为每台设备留最近 240 帧 / 512 KB / 5 分钟（`buffers.py`），重连后手机用 `stream.replay`（参数同上游 `events.since`：`last_sequence` + `replay_epoch`）取回漏掉的增量；有在途 `prompt.submit` 时手机断开不再立刻关上游（宽限期 60s），避免网关把「客户端消失」当中止。旧 App 不调新方法即可，无需重新配对；旧桥不回该方法，App 静默回退 `events.since` |
 | 1.0.x | 0.2.3 | ≥ 0.23 | 无（诊断增强，向后兼容） | `/health` 新增可选的 `degraded`（主机自报的降级码）与 `/status`/诊断里的 `recent_links`、`close_stats`；旧 App 忽略新字段即可，无需重新配对 |
 | 1.0.x | 0.2.2 | ≥ 0.23 | 无（删除代发补齐上游必填项） | `session.delete` REST 代发补 `expected_generation`：上游 `SessionRuntimeRepository.mutate` 对 delete 必填该项，缺失判 `invalid_params`（此前只有不存在的 id 走 404 幂等短路，测试漏网） |
@@ -312,7 +313,7 @@ hermes plugins update hermes-companion
 
 ## 7. 待办清单
 
-- [x] `catalog/hermes-companion.yaml` pin 到 0.1.9（**保留备用，本期不提交 PR**）
+- [x] `catalog/hermes-mobile-partner.yaml` pin 到 0.1.9（**保留备用，本期不提交 PR**）
 - [x] App 握手校验桥 `version` 下限（`PluginVersion.minimum = 0.1.9`），低于则拒绝配对并提示升级
 - [x] App 启动页「找不到插件？」与提示词补上 `hermes plugins install yelter666/HMP-plugin#plugin`
 - [x] 启动页布局：说明窗口外固定、窗口内滚动
@@ -331,11 +332,11 @@ hermes plugins install yelter666/HMP-plugin#plugin
 hermes plugins install https://github.com/yelter666/HMP-plugin#plugin --ref <40位SHA>
 
 # 装（官网离线包）
-hermes plugins install file:///path/to/hermes-companion-0.1.9
+hermes plugins install file:///path/to/hermes-mobile-partner-0.1.9
 
 # 查更新 / 升级
 hermes plugins check-updates
-hermes plugins update hermes-companion
+hermes plugins update hermes-mobile-partner
 
 # 开无人值守自动更新
 hermes plugins auto-update on

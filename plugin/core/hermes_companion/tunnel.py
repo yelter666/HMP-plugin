@@ -46,6 +46,9 @@ from .provision import (
 _URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 _REGISTERED = "Registered tunnel connection"
 _LOG_TAIL = 40
+# `pgrep` 探活结果的短缓存有效期（秒）：/status 按秒轮询、手机每次连上都先打
+# /health，每次都现起子进程不值得。只缓存「本机有没有那条命名隧道」，状态本身照旧实时读。
+TUNNEL_PROBE_TTL = 2.0
 logger = logging.getLogger(__name__)
 
 # 显式覆盖优先（与 DSH 的 DSH_CF_BIN 同思路），其次 PATH，最后几个「别的工具
@@ -190,7 +193,7 @@ class CloudflaredTunnel:
         self._start_drain()
         return url
 
-    def _start_drain(self) -> None:
+    def _start_drain(self, *, named: bool = False) -> None:
         """启动后台排空线程，持续读走 cloudflared 的日志。
 
         启动探测循环只读到「就绪」那一行为止；cloudflared 之后还会继续打日志
@@ -205,6 +208,7 @@ class CloudflaredTunnel:
             return
 
         def drain() -> None:
+            registered = False
             try:
                 for line in iter(proc.stdout.readline, ""):
                     if self._proc is not proc:
@@ -212,6 +216,15 @@ class CloudflaredTunnel:
                     with self._lock:
                         self.state.log_tail = (
                             self.state.log_tail + [redact(line.rstrip())])[-_LOG_TAIL:]
+                        if named and not registered and _REGISTERED in line:
+                            registered = True
+                            # 启动探测超时后仍可能晚到注册成功：清掉「正在连接」提示。
+                            self.state.error = ""
+                            if self.record:
+                                self.state.url = self.record.url
+                                self.state.kind = "named"
+                    if named and registered and not getattr(self, "_watch_active", False):
+                        self._ensure_watchdog()
             except (OSError, ValueError):
                 pass                    # 进程终止时管道关闭，属正常退出
 
@@ -268,6 +281,13 @@ class TunnelManager(CloudflaredTunnel):
         self._watchdog_thread: threading.Thread | None = None
         self._restart_backoff = TUNNEL_RESTART_BACKOFF_BASE
         self._last_restart = 0.0
+        # `pgrep` 探活结果的短缓存：面板按秒轮询 `/status`、手机每次连上都先打
+        # `/health`，每次都现起一个 pgrep 子进程太贵（隧道没起来时一次快照要查
+        # 两三遍）。2s 内的重复探活直接复用上一次结论。
+        self._probe_lock = threading.Lock()
+        self._probe_at = 0.0
+        self._probe_binary: str | None = None
+        self._probe_alive = False
 
     # ---- 开通 ----
     def provision(self, port: int, *, http=None) -> dict[str, Any]:
@@ -336,16 +356,75 @@ class TunnelManager(CloudflaredTunnel):
                     ready = True
                     break
             if not ready:
-                self._terminate_proc()
+                # Cloudflare 边缘握手偶发 30s+（quic 超时后自动重连），25s 内
+                # 没看到 Registered 不代表失败。以前在这里 _terminate_proc()，
+                # 既让桌面端 30s 请求超时，又把明明连上的隧道标成「未在运行」，
+                # 面板于是误报「cloudflared 未在运行，扫码会失败」。
+                # 改为保留进程与乐观状态，后台排空线程看到注册成功后清掉提示；
+                # 真正失效（token 错、出口被封）时 watchdog 会按退避重拉。
                 hint = tail[-1] if tail else "无输出"
-                raise TunnelError(
-                    "TUNNEL_START_FAILED",
-                    f"cloudflared 未注册成功（token 失效或出口被封？）：{hint}",
+                self.state = TunnelState(
+                    running=True, url=record.url, kind="named",
+                    started_at=time.time(), log_tail=tail,
+                    error=f"cloudflared 正在连接边缘节点，注册完成后即可扫码（{hint[:120]}）",
                 )
-            self.state = TunnelState(running=True, url=record.url, kind="named",
-                                     started_at=time.time(), log_tail=tail)
-        self._start_drain()
+            else:
+                self.state = TunnelState(running=True, url=record.url, kind="named",
+                                         started_at=time.time(), log_tail=tail)
+        self._start_drain(named=True)
         return record.url
+
+    @property
+    def running(self) -> bool:
+        if self.state.running and self._alive():
+            return True
+        return self._reconcile()
+
+    @staticmethod
+    def _named_process_alive(binary: str | None) -> bool:
+        """本机是否已有本插件起的 `cloudflared tunnel --no-autoupdate run`。
+
+        面板自带隧道用 `--config`，不算在内；这样热重载丢掉 `_proc` 之后
+        （或桥被别的进程接回时）仍能认出已经连上的命名隧道，不再误报
+        「cloudflared 未在运行」。
+        """
+        if not binary:
+            return False
+        try:
+            out = subprocess.run(["pgrep", "-fl", "cloudflared"],
+                                 capture_output=True, text=True, timeout=2).stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+        base = os.path.basename(binary)
+        for line in out.splitlines():
+            if "tunnel --no-autoupdate run" not in line or " --config " in line:
+                continue
+            if binary in line or base in line:
+                return True
+        return False
+
+    def _named_process_probe(self, binary: str | None) -> bool:
+        """`_named_process_alive` 的 2 秒缓存版（只缓存 pgrep 结果，不缓存状态）。"""
+        now = time.time()
+        with self._probe_lock:
+            if (self._probe_binary == binary and self._probe_at
+                    and now - self._probe_at < TUNNEL_PROBE_TTL):
+                return self._probe_alive
+        alive = self._named_process_alive(binary)
+        with self._probe_lock:
+            self._probe_at = now
+            self._probe_binary = binary
+            self._probe_alive = alive
+        return alive
+
+    def _reconcile(self) -> bool:
+        """状态对账：进程还活着但本实例丢了句柄时，认领它。"""
+        if self.record and not self._alive() and self._named_process_probe(self.binary()):
+            with self._lock:
+                self.state = TunnelState(running=True, url=self.record.url,
+                                         kind="named", started_at=time.time())
+            return True
+        return False
 
     # ---- 断线自愈 ----
     def stop(self) -> None:
@@ -397,7 +476,9 @@ class TunnelManager(CloudflaredTunnel):
         """面板/诊断视图：只有地址与状态，**没有 token**。"""
         rec = self.record
         secrets_map = load_secrets(self.state_dir)
-        alive = self.state.running and self._alive()
+        # `running` 内部已经做 `_reconcile()`；这里不再单独先对一次账，
+        # 否则一次快照会跑两遍 pgrep（热路径，/status 按秒轮询）。
+        alive = self.running
         # 能不能开通固定地址，取决于本机有没有开通凭据。判断要与
         # `provisioner_from()` 完全一致：只有 CF API Token、没有 Account ID 时
         # 那条路同样走不通，不能因为「看起来有 token」就报可开通。

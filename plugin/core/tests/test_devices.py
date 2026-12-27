@@ -11,6 +11,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from hermes_companion import buffers  # noqa: E402
+from hermes_companion.constants import DEVICE_LIMIT  # noqa: E402
 from hermes_companion.devices import DeviceRegistry  # noqa: E402
 
 
@@ -117,6 +119,23 @@ class RegistryTest(unittest.TestCase):
         device, _, _ = self.registry.register(name="old-app")
         self.assertEqual(self.registry.count(), 2)
 
+
+
+    def test_default_limit_allows_five_devices_and_buffer_covers_them(self):
+        self.assertEqual(DEVICE_LIMIT, 5)
+        self.assertGreaterEqual(buffers.DEVICE_LIMIT, DEVICE_LIMIT)
+        reg = DeviceRegistry(Path(self.tmp.name) / "default.json")
+        tokens = []
+        for i in range(5):
+            _, token, evicted = reg.register(name=f"dev-{i}")
+            self.assertEqual(evicted, [])
+            tokens.append(token)
+        self.assertEqual(reg.count(), 5)
+        # 第 6 台才挤掉最久未活跃的第一台。
+        _, _, evicted = reg.register(name="dev-5")
+        self.assertEqual(reg.count(), 5)
+        self.assertEqual(len(evicted), 1)
+        self.assertIsNone(reg.verify(tokens[0]))
 
 if __name__ == "__main__":
     unittest.main()

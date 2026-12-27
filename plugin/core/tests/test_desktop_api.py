@@ -9,6 +9,8 @@
 """
 import json
 import sys
+import threading
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -20,20 +22,44 @@ from hermes_companion import desktop_api as da  # noqa: E402
 
 
 class FakeGateway:
-    def __init__(self, responses):
-        self.responses = list(responses)
+    """假网关。
+
+    - `responses`：按请求到达顺序弹出（串行路径的用例继续用它，最直观）；
+    - `routes`：按 URL 路径精确匹配应答（`/api/...` 或 `(method, path)`），供并发发出
+      多个 GET 的用例使用——并发下到达顺序不定，按顺序弹会把应答配错。
+    - `mint` 用独立计数发号，线程安全；`calls`/`tickets` 的追加同样加锁。
+    """
+
+    def __init__(self, responses=None, routes=None):
+        self.responses = list(responses or [])
+        self.routes = dict(routes or {})
         self.calls = []
         self.tickets = []
+        self._lock = threading.Lock()
+        self._minted = 0
 
     def http(self, method, url, headers, body):
-        self.calls.append((method, url, headers, body))
-        self.tickets.append(headers.get(da.HEADER))
-        if not self.responses:
+        ticket = headers.get(da.HEADER)
+        path = urllib.parse.urlsplit(url).path
+        with self._lock:
+            self.calls.append((method, url, headers, body))
+            self.tickets.append(ticket)
+            entry = self.routes.get((method, path), self.routes.get(path))
+            if entry is None and self.responses:
+                entry = self.responses.pop(0)
+        if entry is None:
             raise AssertionError(f"unexpected request: {method} {url}")
-        return self.responses.pop(0)
+        if callable(entry):
+            return entry(method, url, headers, body)
+        return entry
 
-    def mint(self):
-        return f"tk-{len(self.tickets) + 1}"
+    def _next_ticket(self) -> str:
+        with self._lock:
+            self._minted += 1
+            return f"tk-{self._minted}"
+
+    def mint(self, purpose="native-http", *, profile=None):
+        return self._next_ticket()
 
 
 def q(url):
@@ -42,21 +68,25 @@ def q(url):
 
 class ProfileDispatchTests(unittest.TestCase):
     def test_profiles_bundles_listing_active_and_soul(self):
-        gw = FakeGateway([
-            (200, {"profiles": [{"name": "default", "is_default": True, "model": "m", "skill_count": 3}]}),
-            (200, {"active": "default", "current": "default"}),
-            (200, {"content": "hello soul", "exists": True}),
-        ])
+        # 列表与 active 并发发出，应答按 URL 路由（到达顺序不定）。
+        gw = FakeGateway(routes={
+            "/api/profiles": (200, {
+                "profiles": [{"name": "default", "is_default": True, "model": "m",
+                              "skill_count": 3}]}),
+            "/api/profiles/active": (200, {"active": "default", "current": "default"}),
+            "/api/profiles/default/soul": (200, {"content": "hello soul", "exists": True}),
+        })
         result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILES, {}, http=gw.http)
         self.assertEqual(result["active"], "default")
         self.assertEqual(result["soul"]["content"], "hello soul")
         self.assertEqual(result["profiles"][0]["name"], "default")
         self.assertEqual([c[0] for c in gw.calls], ["GET", "GET", "GET"])
-        self.assertTrue(gw.calls[0][1].endswith("/api/profiles"))
-        self.assertTrue(gw.calls[1][1].endswith("/api/profiles/active"))
-        self.assertTrue(gw.calls[2][1].endswith("/api/profiles/default/soul"))
-        # 三次请求三张票
-        self.assertEqual(gw.tickets, ["tk-1", "tk-2", "tk-3"])
+        paths = sorted(urllib.parse.urlsplit(c[1]).path for c in gw.calls)
+        self.assertEqual(paths, ["/api/profiles", "/api/profiles/active",
+                                 "/api/profiles/default/soul"])
+        # 三次请求三张票，且互不复用
+        self.assertEqual(len(gw.tickets), 3)
+        self.assertEqual(sorted(gw.tickets), ["tk-1", "tk-2", "tk-3"])
 
     def test_profile_sessions_reads_rest_for_named_profile(self):
         gw = FakeGateway([
@@ -114,14 +144,19 @@ class ProfileDispatchTests(unittest.TestCase):
 
 class MarketTests(unittest.TestCase):
     def test_market_trims_rows_and_passes_profile(self):
-        gw = FakeGateway([
-            (200, {"active": "default"}),
-            (200, [{"name": "p1", "label": "P1", "secret": "x"}]),
-            (200, {"plugins": [{"name": "hub1", "runtime_status": "enabled", "path": "/big"}]}),
-            (200, [{"name": "s1", "enabled": True, "provenance": "bundled", "extra": 1}]),
-            (200, {"skills": [{"name": "o1", "identifier": "official/x/o1", "installed": False}]}),
-            (200, {"servers": [{"name": "m1", "enabled": True, "env": {"K": "***"}}]}),
-        ])
+        # 五块数据并发取，按 URL 路由应答。
+        gw = FakeGateway(routes={
+            "/api/profiles/active": (200, {"active": "default"}),
+            "/api/dashboard/plugins": (200, [{"name": "p1", "label": "P1", "secret": "x"}]),
+            "/api/dashboard/plugins/hub": (200, {
+                "plugins": [{"name": "hub1", "runtime_status": "enabled", "path": "/big"}]}),
+            "/api/skills": (200, [{"name": "s1", "enabled": True, "provenance": "bundled",
+                                   "extra": 1}]),
+            "/api/skills/hub/official": (200, {
+                "skills": [{"name": "o1", "identifier": "official/x/o1", "installed": False}]}),
+            "/api/mcp/servers": (200, {
+                "servers": [{"name": "m1", "enabled": True, "env": {"K": "***"}}]}),
+        })
         result = da.dispatch("http://h", gw.mint, da.METHOD_MARKET, {}, http=gw.http)
         self.assertEqual(result["profile"], "default")
         self.assertEqual(result["plugins"], [{"name": "p1", "label": "P1"}])
@@ -130,7 +165,9 @@ class MarketTests(unittest.TestCase):
         self.assertEqual(result["skill_hub"][0]["identifier"], "official/x/o1")
         self.assertEqual(result["mcp_servers"], [{"name": "m1", "enabled": True}])
         # 5 个数据接口都显式带 profile
-        for call in gw.calls[1:]:
+        data_calls = [c for c in gw.calls if not c[1].endswith("/api/profiles/active")]
+        self.assertEqual(len(data_calls), 5)
+        for call in data_calls:
             self.assertEqual(q(call[1]).get("profile"), ["default"], call[1])
         self.assertEqual(len(gw.tickets), 6)
         self.assertEqual(len(set(gw.tickets)), 6, "票据一次性，不得复用")
@@ -196,8 +233,15 @@ class MarketTests(unittest.TestCase):
                         http=FakeGateway([]).http)
 
     def test_upstream_error_maps_to_typed_error(self):
-        gw = FakeGateway([(200, {"active": "default"}),
-                          (403, {"detail": "profile_scope_mismatch"})])
+        denied = (403, {"detail": "profile_scope_mismatch"})
+        gw = FakeGateway(routes={
+            "/api/profiles/active": (200, {"active": "default"}),
+            "/api/dashboard/plugins": denied,
+            "/api/dashboard/plugins/hub": denied,
+            "/api/skills": denied,
+            "/api/skills/hub/official": denied,
+            "/api/mcp/servers": denied,
+        })
         with self.assertRaises(da.DesktopApiError) as ctx:
             da.dispatch("http://h", gw.mint, da.METHOD_MARKET, {}, http=gw.http)
         self.assertEqual(ctx.exception.code, "UPSTREAM_REFUSED")
@@ -206,20 +250,26 @@ class MarketTests(unittest.TestCase):
 
 class RoutineTests(unittest.TestCase):
     def test_routines_bundles_three_lists_with_profile(self):
-        gw = FakeGateway([
-            (200, {"active": "default"}),
-            (200, {"jobs": [{"id": "j1", "name": "N", "schedule": {"expr": "* * * * *"},
-                             "hermes_home": "/huge"}]}),
-            (200, {"blueprints": [{"key": "morning-brief", "title": "Morning",
-                                   "fields": [], "prefill": {"prompt": "x"}}]}),
-            (200, {"targets": [{"id": "local", "name": "Local", "home_target_set": True}]}),
-        ])
+        # 三块列表并发取，按 URL 路由应答。
+        gw = FakeGateway(routes={
+            "/api/profiles/active": (200, {"active": "default"}),
+            "/api/cron/jobs": (200, {
+                "jobs": [{"id": "j1", "name": "N", "schedule": {"expr": "* * * * *"},
+                          "hermes_home": "/huge"}]}),
+            "/api/cron/blueprints": (200, {
+                "blueprints": [{"key": "morning-brief", "title": "Morning",
+                                "fields": [], "prefill": {"prompt": "x"}}]}),
+            "/api/cron/delivery-targets": (200, {
+                "targets": [{"id": "local", "name": "Local", "home_target_set": True}]}),
+        })
         result = da.dispatch("http://h", gw.mint, da.METHOD_ROUTINES, {}, http=gw.http)
         self.assertEqual(result["jobs"][0]["id"], "j1")
         self.assertNotIn("hermes_home", result["jobs"][0])
         self.assertEqual(result["blueprints"][0]["key"], "morning-brief")
         self.assertEqual(result["targets"], [{"id": "local", "name": "Local"}])
-        for call in gw.calls[1:]:
+        data_calls = [c for c in gw.calls if not c[1].endswith("/api/profiles/active")]
+        self.assertEqual(len(data_calls), 3)
+        for call in data_calls:
             self.assertEqual(q(call[1]).get("profile"), ["default"])
 
     def test_action_paths_and_delete(self):
@@ -288,18 +338,18 @@ class RoutineTests(unittest.TestCase):
                          {"blueprint": "morning-brief", "values": {"time": "08:00"}})
 
     def test_jobs_carry_live_state_and_edit_fields(self):
-        gw = FakeGateway([
-            (200, {"active": "default"}),
-            (200, {"jobs": [
+        gw = FakeGateway(routes={
+            "/api/profiles/active": (200, {"active": "default"}),
+            "/api/cron/jobs": (200, {"jobs": [
                 {"id": "j1", "name": "N", "catch_up": True, "context_from": ["self"],
                  "no_agent": True, "script": "scripts/x.sh",
                  "latest_execution": {"status": "claimed", "error": "secret"}},
                 {"id": "j2", "name": "M", "latest_execution": {"status": "failed"}},
                 {"id": "j3", "name": "P", "live_execution": {"id": "e1"}},
             ]}),
-            (200, {"blueprints": []}),
-            (200, {"targets": []}),
-        ])
+            "/api/cron/blueprints": (200, {"blueprints": []}),
+            "/api/cron/delivery-targets": (200, {"targets": []}),
+        })
         result = da.dispatch("http://h", gw.mint, da.METHOD_ROUTINES, {}, http=gw.http)
         self.assertTrue(result["jobs"][0]["live"])
         self.assertFalse(result["jobs"][1]["live"])
@@ -408,23 +458,25 @@ class CandidateExtractionTests(unittest.TestCase):
         self.assertEqual(found, ["~/out/final.md"])
 
     def test_library_aggregates_and_dedupes(self):
-        gw = FakeGateway([
-            (200, {"active": "default"}),
-            (200, {"sessions": [
+        # 会话消息改为并发取，按 URL 路由应答。
+        gw = FakeGateway(routes={
+            "/api/profiles/active": (200, {"active": "default"}),
+            "/api/sessions": (200, {"sessions": [
                 {"id": "s1", "title": "报告", "last_active": 200.0, "message_count": 3,
                  "archived": 0, "hidden": 0},
                 {"id": "s2", "title": "旧的", "last_active": 100.0, "message_count": 1,
                  "archived": 0, "hidden": 0},
                 {"id": "s3", "title": "归档", "archived": 1},
             ]}),
-            (200, {"messages": [
+            "/api/sessions/s1/messages": (200, {"messages": [
                 {"role": "assistant", "content": "MEDIA:/Users/me/r.md"},
                 {"role": "assistant", "content": "",
                  "tool_calls": [{"function": {"name": "write_file",
                                  "arguments": "{\"path\": \"/Users/me/b.png\"}"}}]},
             ]}),
-            (200, {"messages": [{"role": "assistant", "content": "MEDIA:/Users/me/r.md"}]}),
-        ])
+            "/api/sessions/s2/messages": (200, {
+                "messages": [{"role": "assistant", "content": "MEDIA:/Users/me/r.md"}]}),
+        })
         entries = [
             {"path": "/Users/me/r.md", "name": "r.md", "ext": "md", "size": 10, "mtime": 150.0},
             {"path": "/Users/me/b.png", "name": "b.png", "ext": "png", "size": 20, "mtime": 180.0},
@@ -440,11 +492,15 @@ class CandidateExtractionTests(unittest.TestCase):
         # 归档会话被跳过：只拉了两个会话的消息
         self.assertEqual(len(result["sessions"]), 2)
         self.assertEqual(patched.call_count, 1, "第二个会话的候选与第一个重复，但仍核对了一次")
-        session_call = gw.calls[2][1]
-        self.assertIn("/api/sessions/s1/messages", session_call)
+        session_calls = [c for c in gw.calls if "/api/sessions/s1/messages" in c[1]]
+        self.assertEqual(len(session_calls), 1)
+        session_call = session_calls[0][1]
         self.assertEqual(q(session_call)["order"], ["oldest"])
         self.assertEqual(q(session_call)["include_compacted"], ["true"])
         self.assertEqual(q(session_call)["profile"], ["default"])
+        self.assertFalse(any("/api/sessions/s3/messages" in c[1] for c in gw.calls),
+                         "归档会话不发消息请求")
+        self.assertEqual(len(set(gw.tickets)), len(gw.tickets), "票据一次性，不得复用")
 
     def test_hidden_directory_paths_are_not_library_items(self):
         self.assertFalse(da._visible_artifact_path("/Users/me/.hermes/config.yaml"))
@@ -453,11 +509,11 @@ class CandidateExtractionTests(unittest.TestCase):
         self.assertTrue(da._visible_artifact_path("/Users/me/.env.md"), "隐藏目录才跳过，文件名规则交给 workspace")
 
     def test_library_session_messages_404_is_tolerated(self):
-        gw = FakeGateway([
-            (200, {"active": "default"}),
-            (200, {"sessions": [{"id": "gone", "title": "x"}]}),
-            (404, {"detail": "not_found"}),
-        ])
+        gw = FakeGateway(routes={
+            "/api/profiles/active": (200, {"active": "default"}),
+            "/api/sessions": (200, {"sessions": [{"id": "gone", "title": "x"}]}),
+            "/api/sessions/gone/messages": (404, {"detail": "not_found"}),
+        })
         with mock.patch.object(da.workspace, "list_artifacts") as patched:
             result = da.dispatch("http://h", gw.mint, da.METHOD_LIBRARY, {}, http=gw.http)
         self.assertEqual(result["items"], [])
@@ -467,39 +523,51 @@ class CandidateExtractionTests(unittest.TestCase):
 class ScopedGateway(FakeGateway):
     """记录了每次取票的 (profile 作用域, purpose)，供按 profile 取票的方法测试。"""
 
-    def __init__(self, responses):
-        super().__init__(responses)
+    def __init__(self, responses=None, routes=None):
+        super().__init__(responses, routes)
         self.scopes = []
 
     def mint_scoped(self, scope, purpose):
-        self.scopes.append((scope, purpose))
-        return f"tk-{len(self.tickets) + 1}"
+        with self._lock:
+            self.scopes.append((scope, purpose))
+        return self._next_ticket()
 
 
 class ProfileDetailTests(unittest.TestCase):
     def test_detail_aggregates_sections_with_profile_scoped_tickets(self):
-        gw = ScopedGateway([
-            (200, {"profiles": [
+        # 十个属性接口并发取，按 URL 路由应答；先串行确认 profile 存在。
+        gw = ScopedGateway(routes={
+            "/api/profiles": (200, {"profiles": [
                 {"name": "default", "is_default": True},
                 {"name": "work", "description": "工作报告",
                  "ui_meta": {"hermes-bots": {"title": "Work", "color": "#112233"}}},
             ]}),
-            (200, {"content": "soul body", "exists": True}),
-            (200, [{"name": "apple-notes", "enabled": True, "usage": 3, "secret": "drop"}]),
-            (200, [{"name": "web", "label": "Web", "enabled": True, "available": True, "extra": 1}]),
-            (200, {"servers": [{"name": "blender", "enabled": True, "transport": "stdio",
-                                "env": {"K": "***"}}]}),
-            (200, [{"name": "hermes-companion", "label": "伴侣", "version": "0.2.7", "path": "/x"}]),
-            (200, [{"id": "j1", "name": "晨报", "prompt": "big prompt", "schedule_display": "每天 9:00",
-                    "enabled": True, "state": "scheduled"}]),
-            (200, {"active": "", "providers": [{"name": "mem0"}], "builtin_files": {"memory": 2, "user": 1}}),
-            (200, {"totals": {"total_input": 10, "total_output": 20, "total_sessions": 1},
-                   "period_days": 30}),
-            (200, {"platforms": [{"id": "telegram", "name": "Telegram", "configured": False,
-                                  "enabled": False, "env_vars": ["TG_TOKEN"]}]}),
-            (200, {"providers": [{"slug": "agnes", "name": "Agnes", "models": ["m1"],
-                                  "is_current": True, "pricing": {"x": 1}}]}),
-        ])
+            "/api/profiles/work/soul": (200, {"content": "soul body", "exists": True}),
+            "/api/skills": (200, [{"name": "apple-notes", "enabled": True, "usage": 3,
+                                   "secret": "drop"}]),
+            "/api/tools/toolsets": (200, [{"name": "web", "label": "Web", "enabled": True,
+                                           "available": True, "extra": 1}]),
+            "/api/mcp/servers": (200, {"servers": [
+                {"name": "blender", "enabled": True, "transport": "stdio",
+                 "env": {"K": "***"}}]}),
+            "/api/dashboard/plugins": (200, [
+                {"name": "hermes-mobile-partner", "label": "伴侣", "version": "0.2.7",
+                 "path": "/x"}]),
+            "/api/cron/jobs": (200, [
+                {"id": "j1", "name": "晨报", "prompt": "big prompt",
+                 "schedule_display": "每天 9:00", "enabled": True, "state": "scheduled"}]),
+            "/api/memory": (200, {"active": "", "providers": [{"name": "mem0"}],
+                                  "builtin_files": {"memory": 2, "user": 1}}),
+            "/api/analytics/usage": (200, {
+                "totals": {"total_input": 10, "total_output": 20, "total_sessions": 1},
+                "period_days": 30}),
+            "/api/messaging/platforms": (200, {"platforms": [
+                {"id": "telegram", "name": "Telegram", "configured": False,
+                 "enabled": False, "env_vars": ["TG_TOKEN"]}]}),
+            "/api/model/options": (200, {"providers": [
+                {"slug": "agnes", "name": "Agnes", "models": ["m1"],
+                 "is_current": True, "pricing": {"x": 1}}]}),
+        })
         result = da.dispatch("http://h", gw.mint, da.METHOD_PROFILE, {"name": "work"},
                              http=gw.http, mint_scoped=gw.mint_scoped)
         self.assertEqual(result["profile"]["name"], "work")
@@ -509,7 +577,7 @@ class ProfileDetailTests(unittest.TestCase):
                                                "available": True}])
         self.assertEqual(result["mcp_servers"], [{"name": "blender", "enabled": True,
                                                   "transport": "stdio"}])
-        self.assertEqual(result["plugins"], [{"name": "hermes-companion", "label": "伴侣",
+        self.assertEqual(result["plugins"], [{"name": "hermes-mobile-partner", "label": "伴侣",
                                               "version": "0.2.7"}])
         self.assertEqual(result["routines"][0]["id"], "j1")
         self.assertNotIn("prompt", result["routines"][0], "例行任务列表不把整段提示词塞进帧")
@@ -522,11 +590,17 @@ class ProfileDetailTests(unittest.TestCase):
         self.assertEqual(result["models"]["providers"][0]["slug"], "agnes")
         self.assertNotIn("pricing", result["models"]["providers"][0])
         # 第一个请求是不带 profile 的列表；其余 10 个都按目标 profile 取票并带 ?profile=
+        # （这 10 个并发发出，到达顺序不定，所以按集合断言而不是按下标）。
+        self.assertEqual(len(gw.calls), 11)
+        first = gw.calls[0]
+        self.assertEqual(urllib.parse.urlsplit(first[1]).path, "/api/profiles")
         self.assertEqual(gw.scopes[0], (None, "native-http"))
-        for call, scope in zip(gw.calls[1:], gw.scopes[1:]):
+        self.assertEqual(len(gw.scopes), 11)
+        for scope in gw.scopes[1:]:
+            self.assertEqual(scope, ("work", "native-http"))
+        for call in gw.calls[1:]:
             if not call[1].endswith("/soul"):
                 self.assertEqual(q(call[1]).get("profile"), ["work"], call[1])
-            self.assertEqual(scope, ("work", "native-http"), call[1])
         self.assertEqual(len(set(gw.tickets)), len(gw.tickets), "票据一次性，不得复用")
 
     def test_detail_unknown_profile_rejected_before_other_calls(self):
@@ -767,7 +841,7 @@ class ErrorFrameTests(unittest.TestCase):
         self.assertEqual(frame["error"]["code"], -32601)
         self.assertEqual(frame["error"]["data"]["code"], "UPSTREAM_REFUSED")
         self.assertEqual(frame["error"]["data"]["method"], da.METHOD_ROUTINE_ACTION)
-        self.assertEqual(frame["error"]["data"]["source"], "hermes-companion-bridge")
+        self.assertEqual(frame["error"]["data"]["source"], "hermes-mobile-partner-bridge")
 
 
 if __name__ == "__main__":
@@ -807,3 +881,77 @@ class ProfileTimeoutTests(unittest.TestCase):
                              http=gw.http, mint_scoped=gw.mint_scoped,
                              configure=lambda name, ui_meta: {})
         self.assertTrue(result["ok"])
+
+
+class ParallelFetchTests(unittest.TestCase):
+    """互不依赖的只读 GET 必须并发发出（把串行 N 个往返压成 1 个）。
+
+    用 sleep 型假应答量真实耗时：串行跑 N 个 0.15s 的请求至少 N×0.15s，
+    并发只需约 1 个 0.15s。阈值留了余量，只要求「明显小于串行下界」。
+    """
+
+    DELAY = 0.15
+
+    def _slow(self, payload):
+        def handler(method, url, headers, body):
+            time.sleep(self.DELAY)
+            return 200, payload
+        return handler
+
+    def test_market_fires_five_reads_concurrently(self):
+        gw = FakeGateway(routes={
+            "/api/profiles/active": self._slow({"active": "default"}),
+            "/api/dashboard/plugins": self._slow([]),
+            "/api/dashboard/plugins/hub": self._slow({"plugins": []}),
+            "/api/skills": self._slow([]),
+            "/api/skills/hub/official": self._slow({"skills": []}),
+            "/api/mcp/servers": self._slow({"servers": []}),
+        })
+        started = time.monotonic()
+        da.dispatch("http://h", gw.mint, da.METHOD_MARKET, {}, http=gw.http)
+        elapsed = time.monotonic() - started
+        self.assertEqual(len(gw.calls), 6)
+        serial_lower_bound = 6 * self.DELAY
+        self.assertLess(elapsed, serial_lower_bound * 0.75,
+                        f"desktop.market 仍在串行等：{elapsed:.2f}s（串行下界 {serial_lower_bound:.2f}s）")
+
+    def test_profile_detail_fires_sections_concurrently(self):
+        routes = {
+            "/api/profiles": self._slow({"profiles": [{"name": "work"}]}),
+            "/api/profiles/work/soul": self._slow({"content": "", "exists": True}),
+            "/api/skills": self._slow([]),
+            "/api/tools/toolsets": self._slow([]),
+            "/api/mcp/servers": self._slow({"servers": []}),
+            "/api/dashboard/plugins": self._slow([]),
+            "/api/cron/jobs": self._slow({"jobs": []}),
+            "/api/memory": self._slow({}),
+            "/api/analytics/usage": self._slow({"totals": {}}),
+            "/api/messaging/platforms": self._slow({"platforms": []}),
+            "/api/model/options": self._slow({"providers": []}),
+        }
+        gw = ScopedGateway(routes=routes)
+        started = time.monotonic()
+        da.dispatch("http://h", gw.mint, da.METHOD_PROFILE, {"name": "work"},
+                    http=gw.http, mint_scoped=gw.mint_scoped)
+        elapsed = time.monotonic() - started
+        self.assertEqual(len(gw.calls), 11, "1 个存在性检查 + 10 个属性")
+        serial_lower_bound = 11 * self.DELAY
+        self.assertLess(elapsed, serial_lower_bound * 0.6,
+                        f"desktop.profile 仍在串行等：{elapsed:.2f}s（串行下界 {serial_lower_bound:.2f}s）")
+
+    def test_gather_raises_earliest_error_in_declared_order(self):
+        def ok():
+            time.sleep(0.05)
+            return "ok"
+
+        def boom(message):
+            def run():
+                time.sleep(0.02)
+                raise da.DesktopApiError("UPSTREAM_REFUSED", message)
+            return run
+
+        with self.assertRaises(da.DesktopApiError) as ctx:
+            da._gather(ok, boom("第二个失败"), boom("第三个失败"))
+        self.assertEqual(ctx.exception.message, "第二个失败",
+                         "并发失败按传入顺序回抛，与串行看到的错误一致")
+

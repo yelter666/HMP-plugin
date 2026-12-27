@@ -17,7 +17,7 @@ from fastapi import FastAPI  # noqa: E402
 
 from hermes_companion.api import build_router  # noqa: E402
 
-PREFIX = "/api/plugins/hermes-companion"
+PREFIX = "/api/plugins/hermes-mobile-partner"
 
 
 def _flatten(app: FastAPI) -> list[tuple[str, object]]:

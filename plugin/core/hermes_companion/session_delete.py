@@ -29,8 +29,11 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
+from . import __version__
+
 HEADER = "x-hermes-gateway-ticket"
-USER_AGENT = "Hermes-Companion/0.1.0"
+# 跟着包版本走：宿主网关日志里能直接看出是哪个插件版本在代发请求。
+USER_AGENT = f"Hermes-Mobile-Partner/{__version__}"
 
 
 class SessionDeleteError(Exception):
@@ -47,7 +50,7 @@ def error_frame(msg_id: Any, code: str, message: str, method: str = "session.del
         "error": {
             "code": -32601,
             "message": message,
-            "data": {"code": code, "method": method, "source": "hermes-companion-bridge"},
+            "data": {"code": code, "method": method, "source": "hermes-mobile-partner-bridge"},
         },
     }
 

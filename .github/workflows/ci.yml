@@ -82,8 +82,8 @@ jobs:
           export HERMES_HOME="$RUNNER_TEMP/hermes-home"
           mkdir -p "$HERMES_HOME"
           bash scripts/install-plugin.sh
-          test -f "$HERMES_HOME/plugins/hermes-companion/plugin.yaml"
-          test -f "$HERMES_HOME/plugins/hermes-companion/core/hermes_companion/bridge.py"
-          test -f "$HERMES_HOME/desktop-plugins/hermes-companion/plugin.js"
-          test -f "$HERMES_HOME/desktop-plugins/hermes-companion/.hermes-package.json"
+          test -f "$HERMES_HOME/plugins/hermes-mobile-partner/plugin.yaml"
+          test -f "$HERMES_HOME/plugins/hermes-mobile-partner/core/hermes_companion/bridge.py"
+          test -f "$HERMES_HOME/desktop-plugins/hermes-mobile-partner/plugin.js"
+          test -f "$HERMES_HOME/desktop-plugins/hermes-mobile-partner/.hermes-package.json"
           echo "安装产物齐全"

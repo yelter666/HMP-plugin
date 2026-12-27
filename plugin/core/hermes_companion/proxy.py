@@ -321,7 +321,7 @@ def _error_frame(msg_id: Any, message: str, code: str, method: str = "") -> dict
         "error": {
             "code": -32601,
             "message": message,
-            "data": {"code": code, "method": method, "source": "hermes-companion-bridge"},
+            "data": {"code": code, "method": method, "source": "hermes-mobile-partner-bridge"},
         },
     }
 
