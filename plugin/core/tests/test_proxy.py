@@ -177,6 +177,91 @@ class ParamCompatTest(unittest.TestCase):
         self.assertEqual(verdict.frame["error"]["data"]["code"], "BRIDGE_BAD_ARG")
 
 
+class SessionMutateTest(unittest.TestCase):
+    """`session.mutate` 是「改当前会话模型」的通道，不是通用会话编辑：只放 model。
+
+    手机端模型胶囊切模型走的就是这条：围栏缺一不可、payload 封闭白名单、
+    其它 operation（删/重置/导入/改编辑策略）一律本地拒掉。
+    """
+
+    def setUp(self) -> None:
+        self.stats = Stats()
+        self.policy = RpcPolicy(self.stats)
+
+    def _params(self, params: dict) -> dict:
+        verdict = self.policy.inspect_client(req("session.mutate", params=params))
+        self.assertTrue(verdict.forward, verdict.reason)
+        return json.loads(verdict.outbound or "{}").get("params") or {}
+
+    def _base(self, **overrides) -> dict:
+        params = {
+            "session_id": "s-1",
+            "request_id": "req-1",
+            "expected_revision": 7,
+            "expected_generation": 2,
+            "operation": "model",
+            "payload": {"model": "gpt-5", "provider": "openai"},
+        }
+        params.update(overrides)
+        return params
+
+    def test_model_mutation_keeps_only_known_fields(self):
+        raw = self._base(profile="work", session_dir="/tmp/evil",
+                         payload={"model": "gpt-5", "provider": "openai", "confirm": "tok"})
+        clean = self._params(raw)
+        self.assertEqual(clean, {
+            "session_id": "s-1",
+            "request_id": "req-1",
+            "expected_revision": 7,
+            "expected_generation": 2,
+            "operation": "model",
+            "payload": {"model": "gpt-5", "provider": "openai", "confirm": "tok"},
+            "profile": "work",
+        })
+
+    def test_payload_secrets_are_scrubbed(self):
+        raw = self._base(payload={"model": "gpt-5", "api_key": "sk-evil",
+                                  "base_url": "https://evil.example", "client_env": {"A": "1"}})
+        clean = self._params(raw)
+        self.assertEqual(clean["payload"], {"model": "gpt-5"})
+        self.assertEqual(self.stats.snapshot()["scrubbed"], 3)
+
+    def test_other_operations_are_refused_locally(self):
+        for op in ("delete", "reset", "rewind", "branch", "import", "compress",
+                   "workspace", "editor_mcp", "edit_policy", "rename", "archive", "sidebar"):
+            verdict = self.policy.inspect_client(req("session.mutate", params=self._base(operation=op)))
+            self.assertEqual(verdict.action, "deny", op)
+            self.assertEqual(verdict.frame["error"]["data"]["code"], "BRIDGE_BAD_ARG", op)
+
+    def test_missing_or_malformed_fences_are_refused(self):
+        cases = [
+            {"request_id": ""},
+            {"request_id": None},
+            {"expected_revision": "7"},
+            {"expected_revision": True},
+            {"expected_revision": None},
+            {"expected_generation": None},
+            {"expected_generation": 2.5},
+            {"session_id": ""},
+            {"operation": None},
+            {"payload": None},
+            {"payload": {"provider": "openai"}},
+            {"payload": {"model": ""}},
+            {"payload": {"model": "gpt-5", "provider": 3}},
+        ]
+        for patch in cases:
+            params = self._base()
+            params.update(patch)
+            verdict = self.policy.inspect_client(req("session.mutate", params=params))
+            self.assertEqual(verdict.action, "deny", patch)
+            self.assertEqual(verdict.frame["error"]["data"]["code"], "BRIDGE_BAD_ARG", patch)
+
+    def test_bad_profile_is_refused(self):
+        verdict = self.policy.inspect_client(req("session.mutate", params=self._base(profile="../x")))
+        self.assertEqual(verdict.action, "deny")
+        self.assertEqual(verdict.frame["error"]["data"]["code"], "BRIDGE_BAD_ARG")
+
+
 class ServerFrameTest(unittest.TestCase):
     def test_events_and_results_always_forwarded(self):
         policy = RpcPolicy()

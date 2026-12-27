@@ -32,6 +32,9 @@ ALLOWED_METHODS: frozenset[str] = frozenset({
     # 提示词增强：一次性模型调用，不建会话、不写历史；走手机的 interactive 授权回退到
     # legacy handler（llm.oneshot 不在 authority 屏蔽的 session./prompt./message. 命名空间）。
     "llm.oneshot",
+    # 会话写入：只放行安全子集（模型 / 思考强度），由 proxy 净化 operation 与 payload；
+    # 其余 operation（delete / reset / import / editor_mcp …）一律本地拒绝。
+    "session.mutate",
     # 写入（允许触发执行的四条）
     "prompt.submit", "prompt.cancel", "prompt.background", "session.interrupt",
     # 删除会话：interrupt/close 走网关；session.delete 由桥本地代发 REST（见 session_delete.py），
@@ -223,6 +226,66 @@ def _sanitize_session_id_only(params: dict[str, Any]) -> tuple[dict[str, Any], l
     return clean, dropped
 
 
+# `session.mutate` 是网关上「按 revision/generation 围栏提交会话修改」的统一入口，
+# operation 覆盖 delete / reset / import / branch / editor_mcp 等危险操作。
+# 手机端只放行「切换当前会话模型」这一个安全子集：其余 operation 本地拒绝，
+# payload 走封闭白名单（与网关 `_parse_model` 的键集一致），拒绝夹带端点/密钥字段。
+_MUTATE_ALLOWED_OPS = frozenset({"model"})
+_MUTATE_MODEL_PAYLOAD_KEYS = frozenset({"model", "provider", "confirm", "reasoning"})
+_MUTATE_ALLOWED = ("session_id", "request_id", "expected_revision", "expected_generation",
+                   "operation", "payload", "profile")
+
+
+def _require_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ArgError("BRIDGE_BAD_ARG", f"{field} 必须是整数")
+    return value
+
+
+def _sanitize_session_mutate(params: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """`session.mutate`：只接受改当前会话模型（`operation="model"`）。
+
+    为什么只放 model：`session.mutate` 一条 RPC 就能删会话、重置转录、导入整段历史、
+    改 ACP 编辑策略（`editor_mcp` 还带服务端凭据）——这些都不是手机端该有的能力。
+    切换模型是手机「模型胶囊」真正需要的唯一操作，所以按 operation 白名单只放它。
+
+    围栏（`expected_revision` / `expected_generation`）与 `request_id` 都是必需整数/字符串：
+    网关对 model 强制要求 generation，缺了会 4001；本地先拒能给出可读的桥错误码。
+    """
+    dropped = [k for k in params if k not in _MUTATE_ALLOWED]
+
+    operation = params.get("operation")
+    if not isinstance(operation, str) or operation not in _MUTATE_ALLOWED_OPS:
+        raise ArgError("BRIDGE_BAD_ARG", "桥只允许通过 session.mutate 切换当前会话的模型")
+
+    payload = params.get("payload")
+    if not isinstance(payload, dict):
+        raise ArgError("BRIDGE_BAD_ARG", "payload 必须是对象")
+    clean_payload: dict[str, Any] = {}
+    for key in ("model", "provider", "confirm", "reasoning"):
+        value = payload.get(key)
+        if value is not None:
+            clean_payload[key] = _as_text(value, f"payload.{key}", limit=256)
+    dropped.extend(f"payload.{key}" for key in payload if key not in _MUTATE_MODEL_PAYLOAD_KEYS)
+    if "model" not in clean_payload:
+        raise ArgError("BRIDGE_BAD_ARG", "payload.model 必须是非空字符串")
+
+    clean: dict[str, Any] = {
+        "session_id": _as_text(params.get("session_id"), "session_id", limit=128),
+        "request_id": _as_text(params.get("request_id"), "request_id", limit=128),
+        "expected_revision": _require_int(params.get("expected_revision"), "expected_revision"),
+        "expected_generation": _require_int(params.get("expected_generation"),
+                                            "expected_generation"),
+        "operation": operation,
+        "payload": clean_payload,
+    }
+    # 非默认智能体的会话按 profile 分库；形状校验同其它会话方法，是否可服务由网关兜底。
+    profile = _profile_param(params.get("profile"))
+    if profile is not None:
+        clean["profile"] = profile
+    return clean, dropped
+
+
 # ---- 参数兼容层 ----
 # 网关对不认识的参数不是「忽略」，而是整帧判 4001 invalid_params 并把字段名回在
 # `data.fields` 里。实测（0.23.5，两处都复现过）：
@@ -309,6 +372,7 @@ _SANITIZERS: dict[str, str] = {
     "session.interrupt": "_sanitize_interrupt_call",
     "session.close": "_sanitize_session_id_only_call",
     "session.delete": "_sanitize_session_id_only_call",
+    "session.mutate": "_sanitize_session_mutate_call",
     "session.resume": "_normalize_session_resume_call",
     "session.list": "_normalize_session_list_call",
 }
@@ -424,6 +488,8 @@ class RpcPolicy:
                 clean, dropped = _sanitize_interrupt(params)
             elif method in ("session.close", "session.delete"):
                 clean, dropped = _sanitize_session_id_only(params)
+            elif method == "session.mutate":
+                clean, dropped = _sanitize_session_mutate(params)
             elif method == "session.resume":
                 clean, dropped = _normalize_session_resume(params)
             else:
